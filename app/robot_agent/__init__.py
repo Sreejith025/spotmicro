@@ -17,6 +17,7 @@ from app.robot_agent.config import (
     load_agent_config,
 )
 from app.robot_agent.connection_state import ConnectionState
+from app.robot_agent.hardware_executor import HardwareServoExecutor
 from app.robot_agent.safety_authority import LocalSafetyAuthority, NavCommand
 from app.robot_agent.watchdog import SoftwareWatchdog
 from app.robot_agent.client import RobotAgent
@@ -26,6 +27,7 @@ __all__ = [
     "RobotAgentConfig",
     "load_agent_config",
     "ConnectionState",
+    "HardwareServoExecutor",
     "LocalSafetyAuthority",
     "NavCommand",
     "SoftwareWatchdog",

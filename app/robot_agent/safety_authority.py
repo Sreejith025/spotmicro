@@ -59,18 +59,25 @@ class LocalSafetyAuthority:
     any motion generator. Decoupled from physical hardware.
     """
 
-    def __init__(self):
+    def __init__(self, hardware_active: bool = False):
         self._lock = threading.Lock()
         self._current_command: NavCommand = NavCommand.STOP
         self._is_safe_idle: bool = True
         self._emergency_stop: bool = False
         self._last_command_time: float = time.time()
-        self._hardware_active: bool = False  # Strictly False in Stage 2.1
+        self._hardware_active: bool = bool(hardware_active)
 
     @property
     def hardware_active(self) -> bool:
-        """Hardware is strictly disabled during software connection stages."""
-        return self._hardware_active
+        """True only when hardware execution is explicitly enabled and initialized."""
+        with self._lock:
+            return self._hardware_active
+
+    def disable_hardware(self, reason: str = "Hardware disabled") -> None:
+        """Fail-closed helper to mark hardware inactive."""
+        with self._lock:
+            self._hardware_active = False
+            logger.warning(f"LocalSafetyAuthority: hardware marked INACTIVE ({reason})")
 
     @property
     def current_command(self) -> NavCommand:

@@ -23,3 +23,19 @@ SERVO_CHANNELS = {
 
 PCA9685_ADDRESS = 0x40
 SERVO_FREQUENCY = 50
+
+# Stage 3: Verified 4-servo subset (2 mechanical legs on CH0-CH3)
+ACTIVE_SERVO_CHANNELS = (0, 1, 2, 3)
+
+# Conservative mechanical limits (do NOT assume 0 and 180 deg are safe)
+SERVO_MIN_SAFE_ANGLE = 45.0
+SERVO_MAX_SAFE_ANGLE = 135.0
+SERVO_NEUTRAL_ANGLE = 90.0
+
+# Predefined conservative static test poses for high-level dashboard commands (CH0-CH3 only)
+COMMAND_TEST_POSES = {
+    "FORWARD": {0: 105.0, 1: 75.0, 2: 105.0, 3: 75.0},
+    "BACKWARD": {0: 75.0, 1: 105.0, 2: 75.0, 3: 105.0},
+    "TURN_LEFT": {0: 75.0, 1: 75.0, 2: 105.0, 3: 105.0},
+    "TURN_RIGHT": {0: 105.0, 1: 105.0, 2: 75.0, 3: 75.0},
+}

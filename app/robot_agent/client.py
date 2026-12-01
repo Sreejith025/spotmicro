@@ -35,6 +35,7 @@ try:
         load_agent_config,
     )
     from app.robot_agent.connection_state import ConnectionState
+    from app.robot_agent.hardware_executor import HardwareServoExecutor
     from app.robot_agent.safety_authority import LocalSafetyAuthority, NavCommand
     from app.robot_agent.watchdog import SoftwareWatchdog
 except ImportError:
@@ -44,6 +45,7 @@ except ImportError:
         load_agent_config,
     )
     from robot_agent.connection_state import ConnectionState
+    from robot_agent.hardware_executor import HardwareServoExecutor
     from robot_agent.safety_authority import LocalSafetyAuthority, NavCommand
     from robot_agent.watchdog import SoftwareWatchdog
 
@@ -84,10 +86,10 @@ class RobotAgent:
         config: Optional[RobotAgentConfig] = None,
         sio_client: Optional[socketio.Client] = None,
         http_session: Optional[requests.Session] = None,
+        servo_controller: Optional[Any] = None,
     ):
         self._lock = threading.Lock()
         self._state: ConnectionState = ConnectionState.DISCONNECTED
-        self.safety_authority = LocalSafetyAuthority()
 
         # Load or validate configuration
         try:
@@ -96,12 +98,23 @@ class RobotAgent:
             logger.error(f"Configuration failure: {e}. Transitioning to ERROR / SAFE_IDLE.")
             self.config = None
             self._state = ConnectionState.ERROR
-            self.safety_authority.enter_safe_stop(f"Configuration failure: {e}")
 
-        # Attach token redaction to logger
+        hw_enabled = bool(self.config and self.config.hardware_enabled)
+        self.hardware_executor = HardwareServoExecutor(
+            enabled=hw_enabled,
+            servo_controller=servo_controller,
+        )
+        self.safety_authority = LocalSafetyAuthority(
+            hardware_active=self.hardware_executor.enabled,
+        )
+        if self.config is None:
+            self.safety_authority.enter_safe_stop("Configuration failure")
+
+        # Attach token redaction to logger and package parent logger
         if self.config and self.config.operator_token:
             redaction_filter = TokenRedactionFilter(self.config.operator_token)
             logger.addFilter(redaction_filter)
+            logging.getLogger("SpotMicroRobotAgent").addFilter(redaction_filter)
 
         # Software watchdog
         timeout_s = self.config.watchdog_timeout_s if self.config else 5.0
@@ -154,27 +167,50 @@ class RobotAgent:
         def on_disconnect():
             self._set_state(ConnectionState.DISCONNECTED)
             self.safety_authority.enter_safe_stop("Socket.IO disconnected")
+            self.hardware_executor.stop_and_release("Socket.IO disconnected")
             logger.warning("Socket.IO disconnected from backend. Robot entered SAFE_IDLE / STOP.")
 
         @self.sio.on("connect_error")
         def on_connect_error(data=None):
             self._set_state(ConnectionState.ERROR)
             self.safety_authority.enter_safe_stop("Connection error / authentication failed")
+            self.hardware_executor.stop_and_release("Connection error / authentication failed")
             logger.error("Socket.IO connect error (auth rejection or unreachable).")
 
         @self.sio.on("command_executed")
         def on_command(data):
+            if self.watchdog.is_stale or not self.watchdog.check():
+                self._set_state(ConnectionState.SAFE_IDLE)
+                self.safety_authority.enter_safe_stop("Command rejected: watchdog is stale")
+                self.hardware_executor.stop_and_release("Watchdog is stale")
+                logger.warning("Rejected backend command: watchdog is stale.")
+                return
+
             self.watchdog.feed()
             success, cmd, msg = self.safety_authority.process_command(data)
             if not success:
                 self._set_state(ConnectionState.SAFE_IDLE)
                 logger.warning(f"Safety authority rejected backend command: {msg}")
+                self.hardware_executor.stop_and_release(f"Rejected command: {msg}")
+                return
+
+            if cmd == NavCommand.STOP:
+                self.hardware_executor.stop_and_release("STOP command received from backend")
+                return
+
+            self.hardware_executor.execute_command(
+                safety_authority=self.safety_authority,
+                watchdog=self.watchdog,
+                is_connected=self.is_connected,
+                command=cmd,
+            )
 
         @self.sio.on("emergency_stop_triggered")
         def on_estop(data=None):
             self.watchdog.feed()
             self._set_state(ConnectionState.SAFE_IDLE)
             self.safety_authority.trigger_emergency_stop("Backend E-stop broadcast received")
+            self.hardware_executor.emergency_stop("Backend E-stop broadcast received")
 
         @self.sio.on("emergency_stop_reset")
         def on_estop_reset(data=None):
@@ -198,6 +234,7 @@ class RobotAgent:
         """Callback invoked when software watchdog detects stale communication."""
         self._set_state(ConnectionState.SAFE_IDLE)
         self.safety_authority.enter_safe_stop("Watchdog timeout: communication became stale")
+        self.hardware_executor.stop_and_release("Watchdog timeout: communication became stale")
         logger.warning("Watchdog expired: transitioning to SAFE_IDLE / STOP.")
 
     def check_backend_health(self) -> Tuple[bool, Dict[str, Any]]:
@@ -343,7 +380,13 @@ class RobotAgent:
 
         self._set_state(ConnectionState.DISCONNECTED)
         self.safety_authority.enter_safe_stop("Disconnection requested")
+        self.hardware_executor.stop_and_release("Disconnection requested")
         logger.info("RobotAgent disconnected and placed in SAFE_IDLE / STOP.")
+
+    def shutdown(self):
+        """Disconnects, releases CH0-CH3, and cleanly closes hardware resources."""
+        self.disconnect()
+        self.hardware_executor.shutdown()
 
     def get_status(self) -> Dict[str, Any]:
         """
@@ -356,5 +399,6 @@ class RobotAgent:
             "backend_url": self.config.backend_url if self.config else None,
             "watchdog_stale": self.watchdog.is_stale,
             "safety_authority": self.safety_authority.get_status(),
+            "hardware": self.hardware_executor.get_status(),
         }
 
