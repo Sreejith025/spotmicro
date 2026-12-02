@@ -20,6 +20,7 @@ SECURITY & SAFETY CONSTRAINTS:
 
 from __future__ import annotations
 
+import importlib.util
 import logging
 import threading
 import time
@@ -105,7 +106,7 @@ class RobotAgent:
             servo_controller=servo_controller,
         )
         self.safety_authority = LocalSafetyAuthority(
-            hardware_active=self.hardware_executor.enabled,
+            hardware_active=False,
         )
         if self.config is None:
             self.safety_authority.enter_safe_stop("Configuration failure")
@@ -134,6 +135,7 @@ class RobotAgent:
         self._running = False
 
         self._register_socket_events()
+        self._sync_safety_hardware_active()
 
     @property
     def state(self) -> ConnectionState:
@@ -150,6 +152,68 @@ class RobotAgent:
             self._state = new_state
             logger.info(f"Connection state transition: {old_state.value} -> {new_state.value}")
 
+    def get_hardware_status_payload(self) -> Dict[str, Any]:
+        """
+        Builds a non-sensitive hardware/safety status payload for backend telemetry
+        and local diagnostics. Never contains tokens or credentials.
+        """
+        connected = bool(self.is_connected)
+        hw_enabled = bool(self.hardware_executor.hardware_enabled)
+        hw_ready = bool(self.hardware_executor.hardware_ready)
+        estop = bool(self.safety_authority.emergency_stop)
+        watchdog_expired = (time.time() - self.watchdog.last_kick_time) > self.watchdog.timeout_s
+        watchdog_stale = bool(self.watchdog.is_stale or watchdog_expired)
+
+        if estop:
+            safety_state = "ESTOP"
+        elif watchdog_stale:
+            safety_state = "STALE"
+        elif not connected:
+            safety_state = "DISCONNECTED"
+        elif hw_enabled and not hw_ready:
+            safety_state = "UNSAFE"
+        else:
+            safety_state = "SAFE"
+
+        hw_active = bool(
+            connected
+            and hw_enabled
+            and hw_ready
+            and not estop
+            and not watchdog_stale
+            and safety_state == "SAFE"
+        )
+
+        return {
+            "robot_id": "pi5",
+            "connected": connected,
+            "robot_connected": connected,
+            "hardware_enabled": hw_enabled,
+            "hardware_ready": hw_ready,
+            "hardware_active": hw_active,
+            "safety_state": safety_state,
+            "emergency_stop": estop,
+            "watchdog_stale": watchdog_stale,
+            "current_command": self.safety_authority.current_command.value,
+            "is_safe_idle": self.safety_authority.is_safe_idle,
+            "timestamp": time.time(),
+        }
+
+    def _sync_safety_hardware_active(self) -> Dict[str, Any]:
+        """Updates LocalSafetyAuthority.hardware_active from current gated runtime status."""
+        payload = self.get_hardware_status_payload()
+        self.safety_authority.set_hardware_active(payload["hardware_active"])
+        return payload
+
+    def _emit_hardware_status(self) -> None:
+        """Emits sanitized hardware status over Socket.IO when connected."""
+        payload = self._sync_safety_hardware_active()
+        if self.sio.connected:
+            try:
+                self.sio.emit("robot_hardware_status", payload)
+            except Exception as e:
+                logger.debug(f"Failed to emit robot_hardware_status: {e}")
+
     def _register_socket_events(self):
         """Binds Socket.IO event callbacks."""
 
@@ -157,9 +221,13 @@ class RobotAgent:
         def on_connect():
             self._set_state(ConnectionState.AUTHENTICATED)
             self.watchdog.feed()
+            status_payload = self._sync_safety_hardware_active()
             logger.info("Socket.IO connection established and authenticated.")
             try:
-                self.sio.emit("register_robot_agent", {"agent": "pi5", "timestamp": time.time()})
+                self.sio.emit(
+                    "register_robot_agent",
+                    {"agent": "pi5", **status_payload},
+                )
             except Exception as e:
                 logger.debug(f"Failed to emit register_robot_agent: {e}")
 
@@ -168,6 +236,7 @@ class RobotAgent:
             self._set_state(ConnectionState.DISCONNECTED)
             self.safety_authority.enter_safe_stop("Socket.IO disconnected")
             self.hardware_executor.stop_and_release("Socket.IO disconnected")
+            self._sync_safety_hardware_active()
             logger.warning("Socket.IO disconnected from backend. Robot entered SAFE_IDLE / STOP.")
 
         @self.sio.on("connect_error")
@@ -175,6 +244,7 @@ class RobotAgent:
             self._set_state(ConnectionState.ERROR)
             self.safety_authority.enter_safe_stop("Connection error / authentication failed")
             self.hardware_executor.stop_and_release("Connection error / authentication failed")
+            self._sync_safety_hardware_active()
             logger.error("Socket.IO connect error (auth rejection or unreachable).")
 
         @self.sio.on("command_executed")
@@ -183,6 +253,7 @@ class RobotAgent:
                 self._set_state(ConnectionState.SAFE_IDLE)
                 self.safety_authority.enter_safe_stop("Command rejected: watchdog is stale")
                 self.hardware_executor.stop_and_release("Watchdog is stale")
+                self._sync_safety_hardware_active()
                 logger.warning("Rejected backend command: watchdog is stale.")
                 return
 
@@ -192,12 +263,15 @@ class RobotAgent:
                 self._set_state(ConnectionState.SAFE_IDLE)
                 logger.warning(f"Safety authority rejected backend command: {msg}")
                 self.hardware_executor.stop_and_release(f"Rejected command: {msg}")
+                self._emit_hardware_status()
                 return
 
             if cmd == NavCommand.STOP:
                 self.hardware_executor.stop_and_release("STOP command received from backend")
+                self._emit_hardware_status()
                 return
 
+            self._sync_safety_hardware_active()
             self.hardware_executor.execute_command(
                 safety_authority=self.safety_authority,
                 watchdog=self.watchdog,
@@ -211,11 +285,13 @@ class RobotAgent:
             self._set_state(ConnectionState.SAFE_IDLE)
             self.safety_authority.trigger_emergency_stop("Backend E-stop broadcast received")
             self.hardware_executor.emergency_stop("Backend E-stop broadcast received")
+            self._emit_hardware_status()
 
         @self.sio.on("emergency_stop_reset")
         def on_estop_reset(data=None):
             self.watchdog.feed()
             self.safety_authority.reset_emergency_stop()
+            self._emit_hardware_status()
             logger.info("Backend emergency stop reset received. Safety authority reset to SAFE_IDLE / STOP.")
 
         @self.sio.on("telemetry_update")
@@ -235,6 +311,7 @@ class RobotAgent:
         self._set_state(ConnectionState.SAFE_IDLE)
         self.safety_authority.enter_safe_stop("Watchdog timeout: communication became stale")
         self.hardware_executor.stop_and_release("Watchdog timeout: communication became stale")
+        self._emit_hardware_status()
         logger.warning("Watchdog expired: transitioning to SAFE_IDLE / STOP.")
 
     def check_backend_health(self) -> Tuple[bool, Dict[str, Any]]:
@@ -302,12 +379,14 @@ class RobotAgent:
             return False, {"error": str(e)}
 
     def _heartbeat_worker(self):
-        """Background thread emitting periodic pings to keep the connection fresh."""
+        """Background thread emitting periodic heartbeats and hardware status."""
         interval = self.config.heartbeat_interval_s if self.config else 2.0
         while self._running:
             try:
                 if self.sio.connected:
-                    self.sio.emit("ping_server", {"client_time": time.time()})
+                    status_payload = self._sync_safety_hardware_active()
+                    self.sio.emit("ping_server", {"client_time": time.time(), **status_payload})
+                    self.sio.emit("robot_hardware_status", status_payload)
             except Exception as e:
                 logger.debug(f"Heartbeat ping error: {e}")
             time.sleep(interval)
@@ -320,12 +399,19 @@ class RobotAgent:
         if not self.config:
             self._set_state(ConnectionState.ERROR)
             self.safety_authority.enter_safe_stop("Cannot connect without valid configuration")
+            self._sync_safety_hardware_active()
             return False
 
         self._set_state(ConnectionState.CONNECTING)
         backend_url = self.config.backend_url
 
         try:
+            # Prefer websocket when websocket-client is installed, keeping polling fallback
+            preferred_transports = (
+                ["websocket", "polling"]
+                if importlib.util.find_spec("websocket") is not None
+                else ["polling"]
+            )
             # Connect via Socket.IO passing auth payload and headers
             auth_payload = dict(self.config.socketio_auth)
             auth_payload["client_type"] = "robot_agent"
@@ -333,6 +419,7 @@ class RobotAgent:
                 backend_url,
                 auth=auth_payload,
                 headers=self.config.auth_headers,
+                transports=preferred_transports,
                 wait_timeout=wait_timeout,
             )
 
@@ -341,6 +428,7 @@ class RobotAgent:
                 self._set_state(ConnectionState.AUTHENTICATED)
                 self.watchdog.feed()
                 self.watchdog.start()
+                self._emit_hardware_status()
 
                 self._running = True
                 self._heartbeat_thread = threading.Thread(
@@ -354,17 +442,20 @@ class RobotAgent:
             else:
                 self._set_state(ConnectionState.ERROR)
                 self.safety_authority.enter_safe_stop("Connection handshake failed")
+                self._sync_safety_hardware_active()
                 return False
 
         except socketio.exceptions.ConnectionError as e:
             logger.error("Socket.IO connection rejected (authentication failed or server error).")
             self._set_state(ConnectionState.ERROR)
             self.safety_authority.enter_safe_stop("Authentication rejected or connection error")
+            self._sync_safety_hardware_active()
             return False
         except Exception as e:
             logger.error(f"Unexpected connection error: {e}")
             self._set_state(ConnectionState.ERROR)
             self.safety_authority.enter_safe_stop("Unexpected network or connection error")
+            self._sync_safety_hardware_active()
             return False
 
     def disconnect(self):
@@ -381,23 +472,32 @@ class RobotAgent:
         self._set_state(ConnectionState.DISCONNECTED)
         self.safety_authority.enter_safe_stop("Disconnection requested")
         self.hardware_executor.stop_and_release("Disconnection requested")
+        self._sync_safety_hardware_active()
         logger.info("RobotAgent disconnected and placed in SAFE_IDLE / STOP.")
 
     def shutdown(self):
         """Disconnects, releases CH0-CH3, and cleanly closes hardware resources."""
         self.disconnect()
         self.hardware_executor.shutdown()
+        self._sync_safety_hardware_active()
 
     def get_status(self) -> Dict[str, Any]:
         """
         Returns full diagnostic status of the agent.
         Never reveals or includes secret tokens.
         """
+        hw_payload = self._sync_safety_hardware_active()
         return {
             "connection_state": self.state.value,
-            "is_connected": self.is_connected,
+            "is_connected": hw_payload["connected"],
+            "connected": hw_payload["connected"],
             "backend_url": self.config.backend_url if self.config else None,
-            "watchdog_stale": self.watchdog.is_stale,
+            "watchdog_stale": hw_payload["watchdog_stale"],
+            "hardware_enabled": hw_payload["hardware_enabled"],
+            "hardware_ready": hw_payload["hardware_ready"],
+            "hardware_active": hw_payload["hardware_active"],
+            "safety_state": hw_payload["safety_state"],
+            "emergency_stop": hw_payload["emergency_stop"],
             "safety_authority": self.safety_authority.get_status(),
             "hardware": self.hardware_executor.get_status(),
         }

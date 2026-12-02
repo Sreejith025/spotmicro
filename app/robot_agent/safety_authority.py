@@ -73,6 +73,11 @@ class LocalSafetyAuthority:
         with self._lock:
             return self._hardware_active
 
+    def set_hardware_active(self, active: bool) -> None:
+        """Synchronizes runtime hardware_active status from gated executor & connection safety checks."""
+        with self._lock:
+            self._hardware_active = bool(active)
+
     def disable_hardware(self, reason: str = "Hardware disabled") -> None:
         """Fail-closed helper to mark hardware inactive."""
         with self._lock:

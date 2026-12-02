@@ -62,7 +62,8 @@ class HardwareServoExecutor:
         command_poses: Optional[Dict[str, Dict[int, float]]] = None,
     ):
         self._lock = threading.Lock()
-        self._enabled: bool = bool(enabled)
+        self._hardware_enabled: bool = bool(enabled)
+        self._hardware_ready: bool = False
         self._init_error: Optional[str] = None
         self._allowed_channels: Tuple[int, ...] = tuple(ACTIVE_SERVO_CHANNELS)
         self._last_affected_channels: List[int] = []
@@ -74,29 +75,35 @@ class HardwareServoExecutor:
         }
 
         self._controller: Optional[ServoController] = servo_controller
-        if self._enabled:
+        if self._hardware_enabled:
             if self._controller is None:
                 try:
                     self._controller = ServoController(
                         allowed_channels=self._allowed_channels,
                         enabled=True,
                     )
+                    self._hardware_ready = bool(self._controller.is_initialized)
+                    if not self._hardware_ready:
+                        self._init_error = "ServoController did not report initialized"
                 except Exception as e:
-                    self._enabled = False
+                    self._hardware_ready = False
                     self._init_error = str(e)
                     logger.error(
-                        f"hardware_enabled=False (initialization failed): {e}. "
+                        f"hardware_enabled=True, hardware_ready=False (initialization failed): {e}. "
                         "Hardware execution disabled fail-closed."
                     )
             else:
                 try:
                     self._controller.enabled = True
-                    self._controller.initialize()
+                    initialized = bool(self._controller.initialize())
+                    self._hardware_ready = bool(initialized and self._controller.is_initialized)
+                    if not self._hardware_ready:
+                        self._init_error = "Injected ServoController failed to initialize"
                 except Exception as e:
-                    self._enabled = False
+                    self._hardware_ready = False
                     self._init_error = str(e)
                     logger.error(
-                        f"hardware_enabled=False (controller initialization failed): {e}. "
+                        f"hardware_enabled=True, hardware_ready=False (controller initialization failed): {e}. "
                         "Hardware execution disabled fail-closed."
                     )
         else:
@@ -108,9 +115,26 @@ class HardwareServoExecutor:
             )
 
     @property
-    def enabled(self) -> bool:
+    def hardware_enabled(self) -> bool:
+        """Software permission flag (SPOTMICRO_HARDWARE_ENABLED)."""
         with self._lock:
-            return self._enabled
+            return self._hardware_enabled
+
+    @property
+    def hardware_ready(self) -> bool:
+        """True only when hardware is enabled and controller initialized without error."""
+        with self._lock:
+            return bool(
+                self._hardware_enabled
+                and self._hardware_ready
+                and self._init_error is None
+                and self._controller is not None
+                and self._controller.is_initialized
+            )
+
+    @property
+    def enabled(self) -> bool:
+        return self.hardware_ready
 
     @property
     def allowed_channels(self) -> Tuple[int, ...]:
@@ -140,12 +164,12 @@ class HardwareServoExecutor:
         Generates zero PWM when hardware execution is disabled.
         """
         with self._lock:
-            if not self._enabled or self._controller is None:
+            if not self._hardware_enabled or not self._hardware_ready or self._controller is None:
                 self._last_affected_channels = []
                 self._last_execution_status = f"noop_disabled ({reason})"
                 logger.info(
-                    f"Command=STOP, hardware_enabled={self._enabled}, channels=[], "
-                    f"result=success (hardware execution is disabled; no PWM generated; reason={reason})"
+                    f"Command=STOP, hardware_enabled={self._hardware_enabled}, hardware_ready={self._hardware_ready}, "
+                    f"channels=[], result=success (hardware execution inactive; no PWM generated; reason={reason})"
                 )
                 return True
 
@@ -172,12 +196,13 @@ class HardwareServoExecutor:
         Releases controller channels whenever a controller is initialized.
         """
         with self._lock:
-            if self._controller is None or (not self._enabled and not self._controller.is_initialized):
+            if self._controller is None or (not self._hardware_ready and not self._controller.is_initialized):
                 self._last_affected_channels = []
                 self._last_execution_status = f"estop_noop_disabled ({reason})"
                 logger.warning(
-                    f"Command=EMERGENCY_STOP, hardware_enabled={self._enabled}, channels=[], "
-                    f"result=success (hardware execution is disabled; no PWM generated; reason={reason})"
+                    f"Command=EMERGENCY_STOP, hardware_enabled={self._hardware_enabled}, "
+                    f"hardware_ready={self._hardware_ready}, channels=[], "
+                    f"result=success (hardware inactive; no PWM generated; reason={reason})"
                 )
                 return True
 
@@ -186,14 +211,14 @@ class HardwareServoExecutor:
                 self._last_affected_channels = list(released)
                 self._last_execution_status = f"estop_released ({reason})"
                 logger.warning(
-                    f"Command=EMERGENCY_STOP, hardware_enabled={self._enabled}, channels={released}, "
+                    f"Command=EMERGENCY_STOP, hardware_enabled={self._hardware_enabled}, channels={released}, "
                     f"result=released ({reason})"
                 )
                 return True
             except Exception as e:
                 self._last_execution_status = f"estop_release_error ({e})"
                 logger.error(
-                    f"Command=EMERGENCY_STOP, hardware_enabled={self._enabled}, "
+                    f"Command=EMERGENCY_STOP, hardware_enabled={self._hardware_enabled}, "
                     f"channels={list(self._allowed_channels)}, result=failure, error={e}"
                 )
                 return False
@@ -285,23 +310,25 @@ class HardwareServoExecutor:
 
         pose = self._command_poses[command.value]
 
-        # Gate 6: Hardware enable flag protection
+        # Gate 6: Hardware enable flag & initialization readiness protection
         with self._lock:
-            if not self._enabled or not safety_authority.hardware_active:
+            if not self._hardware_enabled or not safety_authority.hardware_active:
                 self._last_affected_channels = []
                 self._last_execution_status = f"skipped_disabled ({command.value})"
                 logger.info(
-                    f"Command={command.value}, hardware_enabled=False, channels=[], "
-                    "result=skipped (hardware execution is disabled; no servo PWM generated)"
+                    f"Command={command.value}, hardware_enabled={self._hardware_enabled}, "
+                    f"hardware_ready={self._hardware_ready}, channels=[], "
+                    "result=skipped (hardware execution is disabled or inactive; no servo PWM generated)"
                 )
                 return False, "Hardware execution is disabled (SPOTMICRO_HARDWARE_ENABLED=false)."
 
-            if self._controller is None:
-                reason = "ServoController is not initialized"
-                self._last_execution_status = f"failure ({reason})"
+            if not self._hardware_ready or self._controller is None or not self._controller.is_initialized:
+                reason = self._init_error or "ServoController is not initialized"
+                self._last_affected_channels = []
+                self._last_execution_status = f"not_ready ({reason})"
                 logger.error(
-                    f"Command={command.value}, hardware_enabled=True, channels=[], "
-                    f"result=failure, reason={reason}"
+                    f"Command={command.value}, hardware_enabled=True, hardware_ready=False, channels=[], "
+                    f"result=rejected, reason={reason}"
                 )
                 return False, f"Refused: {reason}"
 
@@ -384,7 +411,7 @@ class HardwareServoExecutor:
                     self._controller.close()
                 except Exception as e:
                     logger.error(f"Error closing ServoController: {e}")
-            self._enabled = False
+            self._hardware_ready = False
             self._last_affected_channels = []
             self._last_execution_status = "shutdown"
             logger.info("HardwareServoExecutor shut down cleanly.")
@@ -392,8 +419,16 @@ class HardwareServoExecutor:
     def get_status(self) -> Dict[str, Any]:
         """Returns non-sensitive hardware execution status."""
         with self._lock:
+            ctrl_ready = bool(
+                self._hardware_enabled
+                and self._hardware_ready
+                and self._init_error is None
+                and self._controller is not None
+                and self._controller.is_initialized
+            )
             return {
-                "hardware_enabled": self._enabled,
+                "hardware_enabled": self._hardware_enabled,
+                "hardware_ready": ctrl_ready,
                 "allowed_channels": list(self._allowed_channels),
                 "controller_initialized": bool(self._controller and self._controller.is_initialized),
                 "init_error": self._init_error,

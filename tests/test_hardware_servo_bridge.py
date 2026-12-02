@@ -470,6 +470,231 @@ class TestHardwareRobotAgentIntegration(unittest.TestCase):
             self.assertNotIn(forbidden, sys.modules)
 
 
+class TestDynamicHardwareStatusAndHeartbeat(unittest.TestCase):
+    """
+    Tests Scenarios A-H & Transport/Heartbeat reporting for RobotAgent dynamic
+    hardware status distinction (hardware_enabled vs hardware_ready vs hardware_active).
+    """
+
+    def setUp(self):
+        self.test_token = "stage4-status-test-token-789"
+
+    def _make_agent(self, hardware_enabled: bool, servo_controller=None, sio_connected: bool = True):
+        cfg = RobotAgentConfig(
+            backend_url="https://spotmicro-backend.onrender.com",
+            operator_token=self.test_token,
+            watchdog_timeout_s=0.3,
+            heartbeat_interval_s=0.08,
+            hardware_enabled=hardware_enabled,
+        )
+        mock_sio = MagicMock(spec=socketio.Client)
+        mock_sio.connected = sio_connected
+        handlers = {}
+
+        def mock_on(event):
+            def decorator(func):
+                handlers[event] = func
+                return func
+            return decorator
+
+        mock_sio.on.side_effect = mock_on
+        mock_http = MagicMock(spec=requests.Session)
+        agent = RobotAgent(
+            config=cfg,
+            sio_client=mock_sio,
+            http_session=mock_http,
+            servo_controller=servo_controller,
+        )
+        return agent, mock_sio, handlers
+
+    def test_A_default_simulation_status(self):
+        """A. Default SPOTMICRO_HARDWARE_ENABLED=false -> disabled, not ready, inactive."""
+        agent, _, _ = self._make_agent(hardware_enabled=False, servo_controller=None, sio_connected=False)
+        try:
+            st = agent.get_status()
+            self.assertFalse(st["connected"])
+            self.assertFalse(st["hardware_enabled"])
+            self.assertFalse(st["hardware_ready"])
+            self.assertFalse(st["hardware_active"])
+            self.assertEqual(st["safety_state"], "DISCONNECTED")
+            self.assertFalse(st["emergency_stop"])
+        finally:
+            agent.shutdown()
+
+    def test_B_connected_but_hardware_disabled_reports_inactive(self):
+        """B. Connected Robot Agent with hardware_enabled=false -> hardware_active=false."""
+        fake_pca = FakePCA9685()
+        ctrl = ServoController(enabled=False, pca=fake_pca)
+        agent, mock_sio, _ = self._make_agent(hardware_enabled=False, servo_controller=ctrl, sio_connected=True)
+        try:
+            self.assertTrue(agent.connect())
+            st = agent.get_status()
+            self.assertTrue(st["connected"])
+            self.assertFalse(st["hardware_enabled"])
+            self.assertFalse(st["hardware_ready"])
+            self.assertFalse(st["hardware_active"])
+            self.assertEqual(st["safety_state"], "SAFE")
+            for ch in fake_pca.channels:
+                self.assertEqual(ch.writes, [])
+        finally:
+            agent.shutdown()
+
+    def test_C_hardware_enabled_but_init_fails_is_fail_closed(self):
+        """C. SPOTMICRO_HARDWARE_ENABLED=true but PCA9685 init fails -> enabled=True, ready=False, active=False."""
+        broken_ctrl = MagicMock(spec=ServoController)
+        broken_ctrl.is_initialized = False
+        broken_ctrl.initialize.side_effect = OSError("I2C bus 1 / PCA9685 0x40 not found")
+
+        agent, mock_sio, handlers = self._make_agent(
+            hardware_enabled=True,
+            servo_controller=broken_ctrl,
+            sio_connected=True,
+        )
+        try:
+            agent.connect()
+            st = agent.get_status()
+            self.assertTrue(st["hardware_enabled"])
+            self.assertFalse(st["hardware_ready"])
+            self.assertFalse(st["hardware_active"])
+            self.assertEqual(st["safety_state"], "UNSAFE")
+            self.assertFalse(agent.safety_authority.hardware_active)
+            self.assertIn("not found", agent.hardware_executor.init_error or "")
+
+            # Attempting forward command refuses safely
+            handlers["command_executed"]({"command": "forward"})
+            broken_ctrl.set_pose.assert_not_called()
+        finally:
+            agent.shutdown()
+
+    def test_D_hardware_enabled_and_initialized_no_auto_movement(self):
+        """D. Hardware enabled & initialized -> ready=True, active=True on connect, ZERO auto movement."""
+        fake_pca = FakePCA9685()
+        ctrl = ServoController(enabled=True, pca=fake_pca)
+        agent, mock_sio, _ = self._make_agent(hardware_enabled=True, servo_controller=ctrl, sio_connected=True)
+        try:
+            # Before connect: active must remain False
+            st_before = agent.get_status()
+            self.assertTrue(st_before["hardware_enabled"])
+            self.assertTrue(st_before["hardware_ready"])
+            self.assertFalse(st_before["hardware_active"])
+
+            self.assertTrue(agent.connect())
+            st = agent.get_status()
+            self.assertTrue(st["connected"])
+            self.assertTrue(st["hardware_enabled"])
+            self.assertTrue(st["hardware_ready"])
+            self.assertTrue(st["hardware_active"])
+            self.assertEqual(st["safety_state"], "SAFE")
+            self.assertEqual(agent.safety_authority.current_command, NavCommand.STOP)
+            self.assertTrue(agent.safety_authority.is_safe_idle)
+
+            # Critical Requirement 8: ZERO servo PWM emitted on startup/connect
+            for ch in fake_pca.channels:
+                self.assertEqual(ch.writes, [])
+        finally:
+            agent.shutdown()
+
+    def test_E_and_F_estop_and_reset_status_and_no_auto_resume(self):
+        """E & F. E-stop forces hardware_active=False & safety_state=ESTOP; reset keeps SAFE_IDLE / STOP."""
+        fake_pca = FakePCA9685()
+        ctrl = ServoController(enabled=True, pca=fake_pca)
+        agent, _, handlers = self._make_agent(hardware_enabled=True, servo_controller=ctrl, sio_connected=True)
+        try:
+            agent.connect()
+            handlers["command_executed"]({"command": "forward"})
+            for ch in range(4):
+                self.assertGreater(fake_pca.channels[ch].duty_cycle, 0)
+
+            # E. E-Stop
+            handlers["emergency_stop_triggered"]({"message": "Operator E-Stop"})
+            st_estop = agent.get_status()
+            self.assertFalse(st_estop["hardware_active"])
+            self.assertEqual(st_estop["safety_state"], "ESTOP")
+            self.assertTrue(st_estop["emergency_stop"])
+            for ch in range(4):
+                self.assertEqual(fake_pca.channels[ch].duty_cycle, 0)
+
+            # F. Reset E-Stop -> SAFE_IDLE / STOP, no automatic movement
+            handlers["emergency_stop_reset"]({"message": "Cleared"})
+            self.assertEqual(agent.safety_authority.current_command, NavCommand.STOP)
+            self.assertTrue(agent.safety_authority.is_safe_idle)
+            self.assertFalse(agent.safety_authority.emergency_stop)
+            for ch in range(4):
+                self.assertEqual(fake_pca.channels[ch].duty_cycle, 0)
+        finally:
+            agent.shutdown()
+
+    def test_G_disconnect_clears_hardware_active_and_stops(self):
+        """G. Disconnect forces hardware_active=False, safety_state=DISCONNECTED, and STOP."""
+        fake_pca = FakePCA9685()
+        ctrl = ServoController(enabled=True, pca=fake_pca)
+        agent, mock_sio, handlers = self._make_agent(hardware_enabled=True, servo_controller=ctrl, sio_connected=True)
+        try:
+            agent.connect()
+            handlers["command_executed"]({"command": "forward"})
+
+            handlers["disconnect"]()
+            mock_sio.connected = False
+            st = agent.get_status()
+            self.assertFalse(st["connected"])
+            self.assertFalse(st["hardware_active"])
+            self.assertEqual(st["safety_state"], "DISCONNECTED")
+            self.assertEqual(agent.safety_authority.current_command, NavCommand.STOP)
+            for ch in range(4):
+                self.assertEqual(fake_pca.channels[ch].duty_cycle, 0)
+        finally:
+            agent.shutdown()
+
+    def test_H_watchdog_timeout_clears_hardware_active_and_stops(self):
+        """H. Watchdog timeout forces hardware_active=False, safety_state=STALE, and STOP."""
+        fake_pca = FakePCA9685()
+        ctrl = ServoController(enabled=True, pca=fake_pca)
+        agent, _, handlers = self._make_agent(hardware_enabled=True, servo_controller=ctrl, sio_connected=True)
+        try:
+            agent.connect()
+            handlers["command_executed"]({"command": "forward"})
+            time.sleep(0.35)
+            agent._on_watchdog_stale()
+
+            st = agent.get_status()
+            self.assertFalse(st["hardware_active"])
+            self.assertEqual(st["safety_state"], "STALE")
+            self.assertEqual(agent.safety_authority.current_command, NavCommand.STOP)
+            for ch in range(4):
+                self.assertEqual(fake_pca.channels[ch].duty_cycle, 0)
+        finally:
+            agent.shutdown()
+
+    def test_heartbeat_payload_contains_hardware_status_and_no_secrets(self):
+        """Heartbeat emits robot_hardware_status with required fields and zero secrets."""
+        fake_pca = FakePCA9685()
+        ctrl = ServoController(enabled=True, pca=fake_pca)
+        agent, mock_sio, _ = self._make_agent(hardware_enabled=True, servo_controller=ctrl, sio_connected=True)
+        try:
+            agent.connect()
+            time.sleep(0.15)
+            emitted_events = [call.args[0] for call in mock_sio.emit.call_args_list]
+            self.assertIn("robot_hardware_status", emitted_events)
+            self.assertIn("ping_server", emitted_events)
+
+            hw_calls = [c for c in mock_sio.emit.call_args_list if c.args[0] == "robot_hardware_status"]
+            payload = hw_calls[-1].args[1]
+            for key in (
+                "robot_id",
+                "connected",
+                "hardware_enabled",
+                "hardware_ready",
+                "hardware_active",
+                "safety_state",
+                "emergency_stop",
+            ):
+                self.assertIn(key, payload)
+            self.assertNotIn(self.test_token, str(payload))
+            self.assertNotIn("token", payload)
+        finally:
+            agent.shutdown()
+
+
 if __name__ == "__main__":
     unittest.main()
 
