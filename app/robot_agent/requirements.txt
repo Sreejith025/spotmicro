@@ -1,0 +1,9 @@
+# SpotMicro Raspberry Pi 5 Robot Agent Dependencies
+# Compatible with Python 3.10+ (tested on Python 3.11 - 3.13)
+# Note: .env files are parsed natively by app/robot_agent/config.py (no python-dotenv required).
+
+requests>=2.32.0
+python-socketio>=5.17.0
+python-engineio>=4.14.0
+websocket-client>=1.8.0
+

@@ -25,6 +25,7 @@ import logging
 import threading
 import time
 from typing import Any, Callable, Dict, Optional, Tuple
+from urllib.parse import urlparse
 
 import requests
 import socketio
@@ -128,7 +129,8 @@ class RobotAgent:
         self.http_session = http_session or requests.Session()
         self.sio = sio_client or socketio.Client(
             reconnection=False,
-            request_timeout=5,
+            request_timeout=15,
+            websocket_extra_options={"suppress_origin": True},
         )
 
         self._heartbeat_thread: Optional[threading.Thread] = None
@@ -391,9 +393,11 @@ class RobotAgent:
                 logger.debug(f"Heartbeat ping error: {e}")
             time.sleep(interval)
 
-    def connect(self, wait_timeout: float = 5.0) -> bool:
+    def connect(self, wait_timeout: float = 15.0) -> bool:
         """
         Initiates authenticated connection to the SpotMicro web backend.
+        Prefers WebSocket transport when websocket-client is available,
+        with automatic polling fallback if direct WebSocket handshake fails.
         Fails safely to ERROR and SAFE_IDLE / STOP on any failure.
         """
         if not self.config:
@@ -402,26 +406,61 @@ class RobotAgent:
             self._sync_safety_hardware_active()
             return False
 
+        backend_url = (self.config.backend_url or "").strip().rstrip("/")
+        parsed = urlparse(backend_url)
+        if parsed.scheme not in ("http", "https") or not parsed.netloc or parsed.netloc.lower() == "none":
+            logger.error("Invalid backend URL; refusing Socket.IO connection.")
+            self._set_state(ConnectionState.ERROR)
+            self.safety_authority.enter_safe_stop("Invalid backend URL")
+            self._sync_safety_hardware_active()
+            return False
+
         self._set_state(ConnectionState.CONNECTING)
-        backend_url = self.config.backend_url
 
         try:
-            # Prefer websocket when websocket-client is installed, keeping polling fallback
-            preferred_transports = (
-                ["websocket", "polling"]
-                if importlib.util.find_spec("websocket") is not None
-                else ["polling"]
-            )
-            # Connect via Socket.IO passing auth payload and headers
+            has_websocket = importlib.util.find_spec("websocket") is not None
+            preferred_transports = ["websocket", "polling"] if has_websocket else ["polling"]
+
+            # Preserve authenticated Socket.IO payload and headers (never logged)
             auth_payload = dict(self.config.socketio_auth)
             auth_payload["client_type"] = "robot_agent"
-            self.sio.connect(
-                backend_url,
-                auth=auth_payload,
-                headers=self.config.auth_headers,
-                transports=preferred_transports,
-                wait_timeout=wait_timeout,
+
+            logger.info(
+                f"Connecting RobotAgent to {backend_url} (transports={preferred_transports})..."
             )
+            try:
+                self.sio.connect(
+                    backend_url,
+                    auth=auth_payload,
+                    headers=self.config.auth_headers,
+                    transports=preferred_transports,
+                    wait_timeout=wait_timeout,
+                )
+            except socketio.exceptions.ConnectionError as ws_err:
+                err_lower = str(ws_err).lower()
+                is_auth_rejection = any(
+                    marker in err_lower
+                    for marker in ("auth", "token", "unauthorized", "401", "namespace", "rejected")
+                )
+                if has_websocket and preferred_transports[0] == "websocket" and not is_auth_rejection:
+                    logger.warning(
+                        "Direct WebSocket connection failed (%s); falling back to polling transport...",
+                        ws_err,
+                    )
+                    try:
+                        if self.sio.connected:
+                            self.sio.disconnect()
+                    except Exception:
+                        pass
+                    self.sio.connect(
+                        backend_url,
+                        auth=auth_payload,
+                        headers=self.config.auth_headers,
+                        transports=["polling", "websocket"],
+                        wait_timeout=wait_timeout,
+                    )
+                else:
+                    raise
 
             # Verification: is client connected?
             if self.sio.connected:
@@ -446,7 +485,7 @@ class RobotAgent:
                 return False
 
         except socketio.exceptions.ConnectionError as e:
-            logger.error("Socket.IO connection rejected (authentication failed or server error).")
+            logger.error(f"Socket.IO connection rejected or unreachable: {e}")
             self._set_state(ConnectionState.ERROR)
             self.safety_authority.enter_safe_stop("Authentication rejected or connection error")
             self._sync_safety_hardware_active()

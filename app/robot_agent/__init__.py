@@ -14,6 +14,7 @@ SAFETY CONSTRAINTS:
 from app.robot_agent.config import (
     ConfigurationError,
     RobotAgentConfig,
+    get_safe_config_diagnostic,
     load_agent_config,
 )
 from app.robot_agent.connection_state import ConnectionState
@@ -25,6 +26,7 @@ from app.robot_agent.client import RobotAgent
 __all__ = [
     "ConfigurationError",
     "RobotAgentConfig",
+    "get_safe_config_diagnostic",
     "load_agent_config",
     "ConnectionState",
     "HardwareServoExecutor",

@@ -14,7 +14,8 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass
-from typing import Optional
+from pathlib import Path
+from typing import Any, Dict, List, Optional
 from urllib.parse import urlparse
 
 
@@ -37,7 +38,7 @@ class RobotAgentConfig:
             raise ConfigurationError("Missing or invalid SPOTMICRO_BACKEND_URL.")
         
         parsed = urlparse(self.backend_url.strip())
-        if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        if parsed.scheme not in ("http", "https") or not parsed.netloc or parsed.netloc.lower() == "none":
             raise ConfigurationError(
                 f"Invalid SPOTMICRO_BACKEND_URL '{self.backend_url}'. Must begin with http:// or https://"
             )
@@ -78,36 +79,97 @@ class RobotAgentConfig:
         return {"token": self.operator_token.strip()}
 
 
-def _load_dotenv_if_present(dotenv_path: Optional[str] = None):
+def _strip_inline_comment(raw_value: str) -> str:
+    """Strips surrounding quotes and trailing unquoted comments from a .env value."""
+    val = raw_value.strip()
+    if not val:
+        return ""
+    if val[0] in ("'", '"'):
+        quote_char = val[0]
+        end_idx = val.find(quote_char, 1)
+        if end_idx != -1:
+            return val[1:end_idx].strip()
+    # Strip inline comment only when preceded by whitespace on unquoted values
+    for idx, ch in enumerate(val):
+        if ch == "#" and idx > 0 and val[idx - 1].isspace():
+            val = val[:idx].strip()
+            break
+    return val.strip("'\"")
+
+
+def _get_project_root() -> Path:
+    """Returns the SpotMicro repository root (~/spotmicro)."""
+    return Path(__file__).resolve().parent.parent.parent
+
+
+def _load_dotenv_if_present(dotenv_path: Optional[str] = None) -> List[str]:
     """
     Safely loads environment variables from an untracked local .env file
-    if present and not already defined in os.environ.
-    """
-    candidates = []
-    if dotenv_path:
-        candidates.append(dotenv_path)
-    else:
-        candidates.append(os.path.join(os.getcwd(), ".env"))
-        # Also check project root relative to this file
-        project_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-        candidates.append(os.path.join(project_root, ".env"))
+    when variables are missing or empty in os.environ.
+    Supports UTF-8 BOM, optional 'export ' prefixes, quotes, and inline comments.
+    Does not require python-dotenv.
 
+    Returns the list of .env file paths that were read.
+    """
+    candidates: List[Path] = []
+    if dotenv_path:
+        candidates.append(Path(dotenv_path))
+    else:
+        project_root = _get_project_root()
+        # Check project root .env first, then current working directory .env
+        for candidate in (project_root / ".env", Path.cwd() / ".env"):
+            resolved = candidate.resolve()
+            if resolved not in candidates:
+                candidates.append(resolved)
+
+    loaded_files: List[str] = []
     for candidate in candidates:
-        if os.path.isfile(candidate):
-            try:
-                with open(candidate, "r", encoding="utf-8") as f:
-                    for line in f:
-                        line = line.strip()
-                        if not line or line.startswith("#") or "=" not in line:
-                            continue
-                        k, v = line.split("=", 1)
-                        k = k.strip()
-                        v = v.strip().strip("'\"")
-                        if k and k not in os.environ:
-                            os.environ[k] = v
-                break
-            except Exception:
-                pass
+        if not candidate.is_file():
+            continue
+        try:
+            with open(candidate, "r", encoding="utf-8-sig") as f:
+                for raw_line in f:
+                    line = raw_line.strip()
+                    if not line or line.startswith("#"):
+                        continue
+                    if line.startswith("export "):
+                        line = line[7:].strip()
+                    if "=" not in line:
+                        continue
+                    k, v = line.split("=", 1)
+                    k = k.strip()
+                    v = _strip_inline_comment(v)
+                    if k and not os.environ.get(k, "").strip():
+                        os.environ[k] = v
+            loaded_files.append(str(candidate))
+        except Exception:
+            pass
+
+    return loaded_files
+
+
+def get_safe_config_diagnostic(dotenv_path: Optional[str] = None) -> Dict[str, Any]:
+    """
+    Loads .env if present and returns sanitized configuration diagnostics.
+    NEVER includes the actual operator API token.
+    """
+    loaded_files = _load_dotenv_if_present(dotenv_path)
+    backend_url = os.environ.get("SPOTMICRO_BACKEND_URL", "").strip()
+    token = os.environ.get("SPOTMICRO_OPERATOR_API_TOKEN", "").strip()
+    raw_hw = os.environ.get("SPOTMICRO_HARDWARE_ENABLED", "false").strip()
+    try:
+        hw_enabled = _parse_bool_env(raw_hw, default=False)
+    except ConfigurationError:
+        hw_enabled = False
+
+    return {
+        "dotenv_loaded_from": loaded_files,
+        "backend_url_status": "SET" if backend_url else "MISSING",
+        "backend_url": backend_url or None,
+        "token_status": "SET" if token else "MISSING",
+        "token_length": len(token),
+        "hardware_enabled": hw_enabled,
+    }
 
 
 def _parse_bool_env(raw_val: Optional[str], default: bool = False) -> bool:

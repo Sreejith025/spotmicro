@@ -38,6 +38,7 @@ import socketio
 from app.robot_agent.config import (
     ConfigurationError,
     RobotAgentConfig,
+    get_safe_config_diagnostic,
     load_agent_config,
 )
 from app.robot_agent.connection_state import ConnectionState
@@ -124,6 +125,44 @@ class TestRobotAgentConfig(unittest.TestCase):
         # Confirm auth structures
         self.assertEqual(cfg.auth_headers, {"Authorization": f"Bearer {secret_token}"})
         self.assertEqual(cfg.socketio_auth, {"token": secret_token})
+
+    def test_load_dotenv_bom_export_inline_comments_and_empty_env_override(self):
+        """Verify .env loader handles BOM, export prefixes, inline comments, and empty env vars."""
+        import tempfile
+        with tempfile.NamedTemporaryFile("wb", delete=False) as tf:
+            content = (
+                "\ufeff# SpotMicro Pi .env\n"
+                "export SPOTMICRO_BACKEND_URL='https://spotmicro-backend.onrender.com' # render\n"
+                "SPOTMICRO_OPERATOR_API_TOKEN=\"dotenv-secret-token-value\"\n"
+                "SPOTMICRO_HARDWARE_ENABLED=false # keep disabled\n"
+            )
+            tf.write(content.encode("utf-8"))
+            tmp_path = tf.name
+
+        try:
+            with patch.dict(
+                os.environ,
+                {"SPOTMICRO_BACKEND_URL": "", "SPOTMICRO_OPERATOR_API_TOKEN": "   "},
+                clear=True,
+            ):
+                diag = get_safe_config_diagnostic(dotenv_path=tmp_path)
+                self.assertEqual(diag["backend_url_status"], "SET")
+                self.assertEqual(diag["token_status"], "SET")
+                self.assertFalse(diag["hardware_enabled"])
+                self.assertNotIn("dotenv-secret-token-value", str(diag))
+
+                cfg = load_agent_config(dotenv_path=tmp_path)
+                self.assertEqual(cfg.backend_url, "https://spotmicro-backend.onrender.com")
+                self.assertEqual(cfg.operator_token, "dotenv-secret-token-value")
+                self.assertFalse(cfg.hardware_enabled)
+        finally:
+            os.unlink(tmp_path)
+
+    def test_none_url_rejected(self):
+        """String 'None' or 'https://None' must fail closed with ConfigurationError."""
+        for bad_url in ("None", "https://None", "http://None"):
+            with self.assertRaises(ConfigurationError):
+                RobotAgentConfig(backend_url=bad_url, operator_token="valid-token")
 
 
 class TestSoftwareWatchdog(unittest.TestCase):
@@ -398,6 +437,68 @@ class TestRobotAgentClient(unittest.TestCase):
         # Confirm no hardware modules are in sys.modules
         for forbidden in ("adafruit_pca9685", "board", "busio", "RPi.GPIO"):
             self.assertNotIn(forbidden, sys.modules)
+
+    def test_prefers_websocket_with_polling_fallback_on_transport_error(self):
+        """Prefers websocket transport when available and falls back to polling on non-auth failure."""
+        mock_sio = MagicMock(spec=socketio.Client)
+        attempts = []
+
+        def connect_side_effect(url, **kwargs):
+            attempts.append((url, kwargs.get("transports"), kwargs.get("auth")))
+            if len(attempts) == 1:
+                mock_sio.connected = False
+                raise socketio.exceptions.ConnectionError("Connection error")
+            mock_sio.connected = True
+
+        mock_sio.connect.side_effect = connect_side_effect
+        mock_sio.connected = False
+
+        agent = RobotAgent(config=self.config, sio_client=mock_sio)
+        try:
+            with patch("importlib.util.find_spec", return_value=object()):
+                ok = agent.connect(wait_timeout=2.0)
+
+            self.assertTrue(ok)
+            self.assertEqual(agent.state, ConnectionState.AUTHENTICATED)
+            self.assertFalse(agent.safety_authority.hardware_active)
+            self.assertEqual(len(attempts), 2)
+            self.assertEqual(attempts[0][0], "https://spotmicro-backend.onrender.com")
+            self.assertEqual(attempts[0][1], ["websocket", "polling"])
+            self.assertEqual(attempts[0][2]["token"], self.test_token)
+            self.assertEqual(attempts[1][1], ["polling", "websocket"])
+        finally:
+            agent.shutdown()
+
+    def test_auth_rejection_does_not_retry_and_fails_closed(self):
+        """Explicit auth rejection never retries polling and transitions to ERROR + SAFE_IDLE."""
+        mock_sio = MagicMock(spec=socketio.Client)
+        mock_sio.connected = False
+        mock_sio.connect.side_effect = socketio.exceptions.ConnectionError("Authentication required")
+
+        agent = RobotAgent(config=self.config, sio_client=mock_sio)
+        try:
+            with patch("importlib.util.find_spec", return_value=object()):
+                ok = agent.connect(wait_timeout=2.0)
+
+            self.assertFalse(ok)
+            self.assertEqual(mock_sio.connect.call_count, 1)
+            self.assertEqual(agent.state, ConnectionState.ERROR)
+            self.assertEqual(agent.safety_authority.current_command, NavCommand.STOP)
+            self.assertTrue(agent.safety_authority.is_safe_idle)
+            self.assertFalse(agent.safety_authority.hardware_active)
+        finally:
+            agent.shutdown()
+
+    def test_default_socketio_client_suppresses_synthetic_websocket_origin(self):
+        """Default Socket.IO client suppresses synthetic Origin header for non-browser Pi WebSocket connections."""
+        agent = RobotAgent(config=self.config)
+        try:
+            self.assertEqual(
+                getattr(agent.sio.eio, "websocket_extra_options", {}),
+                {"suppress_origin": True},
+            )
+        finally:
+            agent.shutdown()
 
 
 class TestFailureAndRecoverySafety(unittest.TestCase):

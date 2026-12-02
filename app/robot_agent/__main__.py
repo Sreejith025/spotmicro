@@ -25,7 +25,11 @@ import sys
 import time
 
 from app.robot_agent.client import RobotAgent
-from app.robot_agent.config import ConfigurationError, load_agent_config
+from app.robot_agent.config import (
+    ConfigurationError,
+    get_safe_config_diagnostic,
+    load_agent_config,
+)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -33,7 +37,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--check",
         action="store_true",
-        help="Print current safe agent/hardware status and exit without connecting.",
+        help="Print current safe config/agent/hardware status and exit without connecting.",
     )
     parser.add_argument(
         "--wait-timeout",
@@ -50,6 +54,15 @@ def main(argv: list[str] | None = None) -> int:
     )
     logger = logging.getLogger("SpotMicroRobotAgent.Runner")
 
+    diag = get_safe_config_diagnostic()
+    logger.info(
+        "Config diagnostic: BACKEND_URL=%s, TOKEN=%s, HARDWARE_ENABLED=%s, dotenv=%s",
+        diag["backend_url_status"],
+        diag["token_status"],
+        str(diag["hardware_enabled"]).lower(),
+        diag["dotenv_loaded_from"] or "none",
+    )
+
     if args.check:
         try:
             cfg = load_agent_config()
@@ -57,7 +70,11 @@ def main(argv: list[str] | None = None) -> int:
         except ConfigurationError as e:
             logger.warning(f"Configuration check: {e}. Creating fail-closed safe agent.")
             agent = RobotAgent(config=None)
-        print(json.dumps(agent.get_status(), indent=2))
+        output = {
+            "diagnostic": diag,
+            "agent_status": agent.get_status(),
+        }
+        print(json.dumps(output, indent=2))
         agent.shutdown()
         return 0
 
