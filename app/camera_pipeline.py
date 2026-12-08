@@ -18,6 +18,9 @@ SAFETY CONSTRAINTS:
 from __future__ import annotations
 
 import argparse
+import base64
+import importlib
+import importlib.util
 import logging
 import os
 import sys
@@ -67,6 +70,7 @@ DEFAULT_WEIGHTS_PATH = PROJECT_ROOT / "runs" / "detect" / "spotmicro_yolo11n_v1"
 class CameraPipelineConfig:
     """Configuration parameters for the live camera perception pipeline."""
     camera_source: Union[int, str] = 0           # Device index (0, 1), video file, or v4l2 device
+    camera_backend: str = "auto"                 # "auto", "picamera2", "opencv", or "synthetic"
     weights_path: Optional[Union[str, Path]] = None  # Path to YOLO model weights
     imgsz: int = 640                            # YOLO inference input dimension (e.g. 640 or 320)
     conf_threshold: float = 0.35                # Detection confidence filter threshold
@@ -98,6 +102,9 @@ class OpenCVCameraCapture:
     Continuously reads frames into a single-slot buffer so the perception
     loop always consumes the newest available frame.
     """
+
+    is_simulated: bool = False
+    backend_name: str = "opencv"
 
     def __init__(self, source: Union[int, str] = 0, width: int = 640, height: int = 480):
         self.source = source
@@ -209,6 +216,232 @@ class OpenCVCameraCapture:
             self._latest_frame = None
         logger.info(f"Camera capture stopped (grabbed: {self._frame_count}, dropped: {self._dropped_frames})")
 
+    def get_frame_metadata(self) -> Dict[str, Any]:
+        """Returns explicit non-simulated metadata for OpenCV frames."""
+        with self._lock:
+            return {
+                "simulated": False,
+                "camera_backend": self.backend_name,
+                "frame_count": self._frame_count,
+                "dropped_frames": self._dropped_frames,
+                "timestamp": self._latest_timestamp,
+            }
+
+
+# ---------------------------------------------------------------------------
+# Raspberry Pi 5 CSI Camera Capture via Picamera2 (Lazy Import)
+# ---------------------------------------------------------------------------
+
+class Picamera2CameraCapture:
+    """
+    Threaded Raspberry Pi 5 CSI camera capture using Picamera2 / libcamera.
+    Lazy-imports `picamera2` inside start() so non-Pi environments and tests
+    can import this module safely without Picamera2 installed.
+    """
+
+    is_simulated: bool = False
+    backend_name: str = "picamera2"
+
+    def __init__(
+        self,
+        width: int = 640,
+        height: int = 480,
+        camera_num: int = 0,
+        swap_rb: bool = False,
+    ):
+        self.width = int(width)
+        self.height = int(height)
+        self.camera_num = int(camera_num)
+        self.swap_rb = bool(swap_rb)
+
+        self._picam2: Optional[Any] = None
+        self._thread: Optional[threading.Thread] = None
+        self._running = False
+        self._lock = threading.Lock()
+
+        self._latest_frame: Optional[np.ndarray] = None
+        self._latest_timestamp: float = 0.0
+        self._frame_count: int = 0
+        self._dropped_frames: int = 0
+        self._last_read_frame_id: int = -1
+        self._error_status: Optional[str] = None
+
+    def start(self) -> bool:
+        """Lazily imports Picamera2, configures CSI stream, and starts background thread."""
+        if self._running:
+            return True
+
+        try:
+            picam_mod = importlib.import_module("picamera2")
+            Picamera2 = getattr(picam_mod, "Picamera2")
+        except ImportError as e:
+            self._error_status = f"Picamera2 library is unavailable: {e}"
+            logger.error(self._error_status)
+            return False
+
+        try:
+            logger.info(
+                f"Opening Raspberry Pi CSI camera via Picamera2 "
+                f"(camera_num={self.camera_num}, {self.width}x{self.height})"
+            )
+            cam = Picamera2(camera_num=self.camera_num)
+            try:
+                config = cam.create_preview_configuration(
+                    main={"size": (self.width, self.height), "format": "RGB888"}
+                )
+            except Exception:
+                config = cam.create_preview_configuration(
+                    main={"size": (self.width, self.height)}
+                )
+            cam.configure(config)
+            cam.start()
+            self._picam2 = cam
+        except Exception as e:
+            self._error_status = f"Failed to initialize Picamera2 CSI camera: {e}"
+            logger.error(self._error_status)
+            if self._picam2 is not None:
+                try:
+                    self._picam2.close()
+                except Exception:
+                    pass
+                self._picam2 = None
+            return False
+
+        self._running = True
+        self._error_status = None
+        self._thread = threading.Thread(
+            target=self._capture_worker,
+            name="Picamera2CaptureThread",
+            daemon=True,
+        )
+        self._thread.start()
+
+        start_wait = time.time()
+        while time.time() - start_wait < 2.0:
+            with self._lock:
+                if self._latest_frame is not None:
+                    break
+            time.sleep(0.02)
+
+        return True
+
+    def _normalize_frame(self, frame: Any) -> Optional[np.ndarray]:
+        if frame is None or not isinstance(frame, np.ndarray) or frame.size == 0:
+            return None
+        if frame.ndim == 3 and frame.shape[2] == 4:
+            return cv2.cvtColor(frame, cv2.COLOR_BGRA2BGR)
+        if frame.ndim == 3 and frame.shape[2] == 3 and self.swap_rb:
+            return cv2.cvtColor(frame, cv2.COLOR_RGB2BGR)
+        return frame
+
+    def _capture_worker(self):
+        """Continuously captures CSI frames into single-slot buffer."""
+        while self._running:
+            if self._picam2 is None:
+                with self._lock:
+                    self._error_status = "Picamera2 device closed"
+                break
+
+            try:
+                raw_frame = self._picam2.capture_array()
+                frame = self._normalize_frame(raw_frame)
+            except Exception as e:
+                with self._lock:
+                    self._error_status = f"Picamera2 capture error: {e}"
+                time.sleep(0.05)
+                continue
+
+            capture_time = time.time()
+            if frame is None:
+                with self._lock:
+                    self._error_status = "Picamera2 returned empty frame"
+                time.sleep(0.05)
+                continue
+
+            with self._lock:
+                if self._frame_count > 0 and self._last_read_frame_id < self._frame_count - 1:
+                    self._dropped_frames += (self._frame_count - 1 - self._last_read_frame_id)
+                self._latest_frame = frame
+                self._latest_timestamp = capture_time
+                self._frame_count += 1
+                self._error_status = None
+
+    def read_frame(self) -> Tuple[bool, Optional[np.ndarray], float, Optional[str]]:
+        """
+        Retrieves the freshest CSI frame.
+        Returns: (success, frame_bgr, timestamp, error_message).
+        """
+        with self._lock:
+            if self._error_status is not None and self._latest_frame is None:
+                return False, None, 0.0, self._error_status
+            if self._latest_frame is None:
+                return False, None, 0.0, "No CSI frame available yet"
+
+            frame = self._latest_frame.copy()
+            ts = self._latest_timestamp
+            self._last_read_frame_id = self._frame_count - 1
+            return True, frame, ts, None
+
+    def is_opened(self) -> bool:
+        with self._lock:
+            return self._running and self._picam2 is not None
+
+    def stop(self):
+        """Stops CSI capture worker and closes Picamera2 cleanly."""
+        self._running = False
+        if self._thread is not None and self._thread.is_alive():
+            self._thread.join(timeout=1.5)
+        if self._picam2 is not None:
+            try:
+                self._picam2.stop()
+            except Exception:
+                pass
+            try:
+                self._picam2.close()
+            except Exception:
+                pass
+            self._picam2 = None
+        with self._lock:
+            self._latest_frame = None
+        logger.info(
+            f"Picamera2 capture stopped (grabbed: {self._frame_count}, dropped: {self._dropped_frames})"
+        )
+
+    def get_frame_metadata(self) -> Dict[str, Any]:
+        """Returns explicit non-simulated metadata for Picamera2 CSI frames."""
+        with self._lock:
+            return {
+                "simulated": False,
+                "camera_backend": self.backend_name,
+                "frame_count": self._frame_count,
+                "dropped_frames": self._dropped_frames,
+                "timestamp": self._latest_timestamp,
+            }
+
+
+def encode_frame_jpeg_b64(
+    frame: np.ndarray,
+    quality: int = 70,
+    max_width: int = 640,
+) -> Tuple[Optional[str], int, int]:
+    """Encodes a BGR numpy frame as base64 JPEG, resizing if wider than max_width."""
+    if frame is None or not isinstance(frame, np.ndarray) or frame.size == 0:
+        return None, 0, 0
+
+    h, w = frame.shape[:2]
+    target = frame
+    if max_width > 0 and w > max_width:
+        scale = max_width / float(w)
+        new_h = max(1, int(round(h * scale)))
+        target = cv2.resize(frame, (max_width, new_h), interpolation=cv2.INTER_AREA)
+        h, w = target.shape[:2]
+
+    clamped_quality = max(20, min(95, int(quality)))
+    ok, buf = cv2.imencode(".jpg", target, [int(cv2.IMWRITE_JPEG_QUALITY), clamped_quality])
+    if not ok:
+        return None, 0, 0
+    return base64.b64encode(buf.tobytes()).decode("ascii"), int(w), int(h)
+
 
 # ---------------------------------------------------------------------------
 # Synthetic Camera Capture for Software-Only Testing
@@ -219,6 +452,9 @@ class SyntheticCameraCapture:
     Generates synthetic frames for unit tests and simulation without hardware.
     Supports injecting synthetic hazards (person, obstacle, clear corridor).
     """
+
+    is_simulated: bool = True
+    backend_name: str = "synthetic"
 
     def __init__(self, width: int = 640, height: int = 480, scenario: str = "clear"):
         self.width = width
@@ -265,6 +501,63 @@ class SyntheticCameraCapture:
     def stop(self):
         self._running = False
 
+    def get_frame_metadata(self) -> Dict[str, Any]:
+        """Returns explicit simulated=True metadata for synthetic frames."""
+        return {
+            "simulated": True,
+            "camera_backend": self.backend_name,
+            "frame_count": self._frame_count,
+            "scenario": self.scenario,
+        }
+
+
+def create_camera_capture(config: CameraPipelineConfig) -> Any:
+    """
+    Selects the appropriate camera capture backend without falsely claiming
+    synthetic frames are real camera hardware.
+    """
+    backend = (config.camera_backend or "auto").strip().lower()
+    if config.test_mode or backend == "synthetic":
+        return SyntheticCameraCapture(
+            width=config.camera_width,
+            height=config.camera_height,
+        )
+
+    if backend == "picamera2":
+        cam_num = int(config.camera_source) if str(config.camera_source).isdigit() else 0
+        return Picamera2CameraCapture(
+            width=config.camera_width,
+            height=config.camera_height,
+            camera_num=cam_num,
+        )
+
+    if backend == "opencv":
+        return OpenCVCameraCapture(
+            source=config.camera_source,
+            width=config.camera_width,
+            height=config.camera_height,
+        )
+
+    # Auto-selection: prefer Picamera2 on Linux CSI when picamera2 is available
+    is_csi_source = str(config.camera_source).lower() in ("0", "csi", "picamera2")
+    if (
+        sys.platform.startswith("linux")
+        and is_csi_source
+        and importlib.util.find_spec("picamera2") is not None
+    ):
+        cam_num = int(config.camera_source) if str(config.camera_source).isdigit() else 0
+        return Picamera2CameraCapture(
+            width=config.camera_width,
+            height=config.camera_height,
+            camera_num=cam_num,
+        )
+
+    return OpenCVCameraCapture(
+        source=config.camera_source,
+        width=config.camera_width,
+        height=config.camera_height,
+    )
+
 
 # ---------------------------------------------------------------------------
 # Live Camera Navigation Pipeline
@@ -300,17 +593,14 @@ class LiveCameraPipeline:
 
         # Initialize camera source if not passed in
         if self.capture_device is None:
-            if self.config.test_mode:
-                self.capture_device = SyntheticCameraCapture(
-                    width=self.config.camera_width,
-                    height=self.config.camera_height
-                )
-            else:
-                self.capture_device = OpenCVCameraCapture(
-                    source=self.config.camera_source,
-                    width=self.config.camera_width,
-                    height=self.config.camera_height
-                )
+            self.capture_device = create_camera_capture(self.config)
+
+    @property
+    def is_simulated_source(self) -> bool:
+        """True if frames originate from SyntheticCameraCapture/test_mode rather than physical camera."""
+        if self.capture_device is not None and hasattr(self.capture_device, "is_simulated"):
+            return bool(getattr(self.capture_device, "is_simulated"))
+        return bool(self.config.test_mode)
 
     def _init_model(self):
         """Loads the Ultralytics YOLO model from weights path."""
@@ -411,6 +701,12 @@ class LiveCameraPipeline:
 
         # 4. Query the deterministic NavigationDecisionEngine
         decision = self.nav_engine.decide(nav_input)
+        decision.telemetry["simulated"] = self.is_simulated_source
+        decision.telemetry["camera_backend"] = getattr(
+            self.capture_device,
+            "backend_name",
+            "synthetic" if self.is_simulated_source else "camera",
+        )
         latency_ms = (time.perf_counter() - t_start) * 1000.0
 
         self._last_decision = decision
@@ -575,6 +871,12 @@ def parse_args(args: Optional[List[str]] = None) -> argparse.Namespace:
         help="Camera source: integer index (0, 1), video file path, or /dev/video0 (default: 0)"
     )
     parser.add_argument(
+        "--backend", "-b",
+        default="auto",
+        choices=["auto", "picamera2", "opencv", "synthetic"],
+        help="Camera capture backend: auto, picamera2, opencv, or synthetic (default: auto)"
+    )
+    parser.add_argument(
         "--weights", "-w",
         default=str(DEFAULT_WEIGHTS_PATH),
         help=f"Path to trained YOLO weights file (default: {DEFAULT_WEIGHTS_PATH})"
@@ -625,6 +927,7 @@ def main():
 
     config = CameraPipelineConfig(
         camera_source=cam_source,
+        camera_backend=args.backend,
         weights_path=args.weights,
         imgsz=args.imgsz,
         conf_threshold=args.conf,

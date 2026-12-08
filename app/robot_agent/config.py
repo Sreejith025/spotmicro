@@ -32,6 +32,9 @@ class RobotAgentConfig:
     watchdog_timeout_s: float = 5.0
     heartbeat_interval_s: float = 2.0
     hardware_enabled: bool = False
+    camera_enabled: bool = False
+    camera_fps: float = 5.0
+    camera_yolo_enabled: bool = False
 
     def __post_init__(self):
         if not self.backend_url or not isinstance(self.backend_url, str):
@@ -54,6 +57,15 @@ class RobotAgentConfig:
 
         if not isinstance(self.hardware_enabled, bool):
             raise ConfigurationError("hardware_enabled must be a boolean.")
+
+        if not isinstance(self.camera_enabled, bool):
+            raise ConfigurationError("camera_enabled must be a boolean.")
+
+        if self.camera_fps <= 0 or self.camera_fps > 30:
+            raise ConfigurationError("camera_fps must be within (0, 30].")
+
+        if not isinstance(self.camera_yolo_enabled, bool):
+            raise ConfigurationError("camera_yolo_enabled must be a boolean.")
 
     def __repr__(self) -> str:
         """Sanitized representation that never prints the actual secret token."""
@@ -190,6 +202,9 @@ def load_agent_config(
     watchdog_timeout_s: Optional[float] = None,
     heartbeat_interval_s: Optional[float] = None,
     hardware_enabled: Optional[bool] = None,
+    camera_enabled: Optional[bool] = None,
+    camera_fps: Optional[float] = None,
+    camera_yolo_enabled: Optional[bool] = None,
     dotenv_path: Optional[str] = None,
 ) -> RobotAgentConfig:
     """
@@ -227,11 +242,33 @@ def load_agent_config(
             default=False,
         )
 
+    if camera_enabled is None:
+        camera_enabled = _parse_bool_env(
+            os.environ.get("SPOTMICRO_CAMERA_ENABLED", "false"),
+            default=False,
+        )
+
+    if camera_fps is None:
+        raw_cam_fps = os.environ.get("SPOTMICRO_CAMERA_FPS", "5.0").strip()
+        try:
+            camera_fps = float(raw_cam_fps)
+        except ValueError:
+            raise ConfigurationError(f"Invalid SPOTMICRO_CAMERA_FPS: {raw_cam_fps}")
+
+    if camera_yolo_enabled is None:
+        camera_yolo_enabled = _parse_bool_env(
+            os.environ.get("SPOTMICRO_CAMERA_YOLO", "false"),
+            default=False,
+        )
+
     return RobotAgentConfig(
         backend_url=resolved_url,
         operator_token=resolved_token,
         watchdog_timeout_s=watchdog_timeout_s,
         heartbeat_interval_s=heartbeat_interval_s,
         hardware_enabled=hardware_enabled,
+        camera_enabled=camera_enabled,
+        camera_fps=camera_fps,
+        camera_yolo_enabled=camera_yolo_enabled,
     )
 

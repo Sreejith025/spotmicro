@@ -25,9 +25,15 @@ from app.camera_pipeline import (
     CameraPipelineConfig,
     LiveCameraPipeline,
     OpenCVCameraCapture,
+    Picamera2CameraCapture,
     SyntheticCameraCapture,
+    create_camera_capture,
+    encode_frame_jpeg_b64,
     parse_args,
 )
+from app.robot_agent.camera_streamer import RobotAgentCameraStreamer
+from app.robot_agent.client import RobotAgent
+from app.robot_agent.config import RobotAgentConfig
 from app.navigation import (
     BoundingBox,
     Detection,
@@ -313,6 +319,176 @@ class TestCLIArgumentParsing(unittest.TestCase):
         self.assertTrue(args.headless)
         self.assertTrue(args.test_mode)
         self.assertEqual(args.max_frames, 10)
+
+
+class TestPicamera2AndStreaming(unittest.TestCase):
+    """Tests mocked Picamera2 capture, frame metadata, JPEG encoding, and RobotAgent streaming."""
+
+    def test_picamera2_lazy_import_not_loaded_on_module_import(self):
+        self.assertNotIn("picamera2", sys.modules)
+        cam = Picamera2CameraCapture(width=320, height=240)
+        self.assertFalse(cam.is_simulated)
+        self.assertEqual(cam.backend_name, "picamera2")
+        self.assertNotIn("picamera2", sys.modules)
+
+    def test_picamera2_missing_fails_gracefully(self):
+        cam = Picamera2CameraCapture(width=320, height=240)
+        with patch("importlib.import_module", side_effect=ImportError("No module named 'picamera2'")):
+            self.assertFalse(cam.start())
+        ok, frame, _, err = cam.read_frame()
+        self.assertFalse(ok)
+        self.assertIsNone(frame)
+        self.assertIn("picamera2", (err or "").lower())
+
+    def test_picamera2_mocked_capture_and_metadata(self):
+        mock_picam_instance = MagicMock()
+        mock_picam_instance.create_preview_configuration.return_value = {"size": (320, 240)}
+        # Simulate BGRA frame returned from Picamera2 capture_array()
+        mock_picam_instance.capture_array.return_value = np.full((240, 320, 4), 128, dtype=np.uint8)
+        mock_picam_cls = MagicMock(return_value=mock_picam_instance)
+        mock_mod = MagicMock(Picamera2=mock_picam_cls)
+
+        cam = Picamera2CameraCapture(width=320, height=240, camera_num=0)
+        with patch("importlib.import_module", return_value=mock_mod):
+            started = cam.start()
+
+        try:
+            self.assertTrue(started)
+            self.assertTrue(cam.is_opened())
+            time.sleep(0.06)
+            ok, frame, ts, err = cam.read_frame()
+            self.assertTrue(ok)
+            self.assertIsNotNone(frame)
+            self.assertEqual(frame.shape, (240, 320, 3))
+            self.assertIsNone(err)
+            self.assertGreater(ts, 0.0)
+
+            meta = cam.get_frame_metadata()
+            self.assertFalse(meta["simulated"])
+            self.assertEqual(meta["camera_backend"], "picamera2")
+        finally:
+            cam.stop()
+            mock_picam_instance.stop.assert_called()
+            mock_picam_instance.close.assert_called()
+
+    def test_explicit_simulated_metadata_across_backends(self):
+        syn = SyntheticCameraCapture(width=320, height=240)
+        self.assertTrue(syn.get_frame_metadata()["simulated"])
+        ocv = OpenCVCameraCapture(source=0, width=320, height=240)
+        self.assertFalse(ocv.get_frame_metadata()["simulated"])
+        pic = Picamera2CameraCapture(width=320, height=240)
+        self.assertFalse(pic.get_frame_metadata()["simulated"])
+
+    def test_encode_frame_jpeg_b64_and_resize(self):
+        import base64
+        large = np.zeros((720, 1280, 3), dtype=np.uint8)
+        b64, w, h = encode_frame_jpeg_b64(large, quality=65, max_width=640)
+        self.assertIsNotNone(b64)
+        self.assertEqual(w, 640)
+        self.assertEqual(h, 360)
+        raw = base64.b64decode(b64)
+        # Valid JPEG SOI header
+        self.assertTrue(raw.startswith(b"\xff\xd8"))
+
+    def test_robot_agent_throttled_streaming_and_nonblocking_yolo(self):
+        """Verifies camera streaming via RobotAgent preserves hardware_active=False and does not block heartbeat."""
+        mock_cam = MagicMock(spec=Picamera2CameraCapture)
+        mock_cam.is_simulated = False
+        mock_cam.backend_name = "picamera2"
+        mock_cam.start.return_value = True
+        mock_cam.read_frame.return_value = (
+            True,
+            np.full((240, 320, 3), 90, dtype=np.uint8),
+            time.time(),
+            None,
+        )
+
+        # Mock YOLO output (1 person detection matching Ultralytics Boxes structure)
+        class _MockBoxes:
+            def __init__(self):
+                self.xyxyn = [[0.4, 0.2, 0.6, 0.8]]
+                self.conf = [0.88]
+                self.cls = [0]
+
+            def __len__(self):
+                return 1
+
+        class _MockResult:
+            def __init__(self):
+                self.names = {0: "person"}
+                self.boxes = _MockBoxes()
+
+        mock_yolo = MagicMock(return_value=[_MockResult()])
+
+        cfg = RobotAgentConfig(
+            backend_url="https://spotmicro-backend.onrender.com",
+            operator_token="camera-stream-test-token-123",
+            watchdog_timeout_s=2.0,
+            heartbeat_interval_s=0.05,
+            hardware_enabled=False,
+            camera_enabled=True,
+            camera_fps=10.0,
+            camera_yolo_enabled=True,
+        )
+        mock_sio = MagicMock()
+        mock_sio.connected = True
+
+        streamer = RobotAgentCameraStreamer(
+            emit_fn=lambda evt, payload: mock_sio.emit(evt, payload),
+            is_connected_fn=lambda: mock_sio.connected,
+            enabled=True,
+            max_fps=10.0,
+            yolo_enabled=True,
+            capture_device=mock_cam,
+            yolo_model=mock_yolo,
+        )
+        agent = RobotAgent(config=cfg, sio_client=mock_sio, camera_streamer=streamer)
+        try:
+            self.assertTrue(agent.connect())
+            time.sleep(0.28)
+            emitted = [c.args for c in mock_sio.emit.call_args_list]
+            frame_events = [args[1] for args in emitted if args[0] == "robot_camera_frame"]
+            ping_events = [args[1] for args in emitted if args[0] == "ping_server"]
+
+            self.assertGreaterEqual(len(frame_events), 1)
+            self.assertGreaterEqual(len(ping_events), 2)
+            sample = frame_events[-1]
+            self.assertFalse(sample["simulated"])
+            self.assertEqual(sample["camera_backend"], "picamera2")
+            self.assertEqual(sample["mime_type"], "image/jpeg")
+            self.assertTrue(sample["model_loaded"])
+            self.assertEqual(len(sample["detections"]), 1)
+            self.assertEqual(sample["detections"][0]["class"], "person")
+            # Missing physical ultrasonic sensors preserves Rule 9 fail-safe (STOP or WAIT)
+            self.assertIn(sample["decision"]["command"], ("STOP", "WAIT"))
+            self.assertFalse(agent.safety_authority.hardware_active)
+            for forbidden in ("adafruit_pca9685", "board", "busio", "RPi.GPIO"):
+                self.assertNotIn(forbidden, sys.modules)
+        finally:
+            agent.shutdown()
+            mock_cam.stop.assert_called()
+
+    def test_synthetic_camera_streamer_never_labeled_real(self):
+        syn = SyntheticCameraCapture(width=320, height=240, scenario="clear")
+        syn.start()
+        sent = []
+        streamer = RobotAgentCameraStreamer(
+            emit_fn=lambda evt, p: sent.append((evt, p)),
+            is_connected_fn=lambda: True,
+            enabled=True,
+            capture_device=syn,
+        )
+        payload = streamer.capture_and_build_payload()
+        self.assertIsNotNone(payload)
+        self.assertTrue(payload["simulated"])
+        self.assertEqual(payload["camera_backend"], "synthetic")
+        syn.stop()
+
+    def test_create_camera_capture_respects_synthetic_and_picamera2(self):
+        syn_cfg = CameraPipelineConfig(test_mode=True)
+        self.assertIsInstance(create_camera_capture(syn_cfg), SyntheticCameraCapture)
+        pi_cfg = CameraPipelineConfig(camera_backend="picamera2")
+        self.assertIsInstance(create_camera_capture(pi_cfg), Picamera2CameraCapture)
 
 
 if __name__ == "__main__":

@@ -89,6 +89,7 @@ class RobotAgent:
         sio_client: Optional[socketio.Client] = None,
         http_session: Optional[requests.Session] = None,
         servo_controller: Optional[Any] = None,
+        camera_streamer: Optional[Any] = None,
     ):
         self._lock = threading.Lock()
         self._state: ConnectionState = ConnectionState.DISCONNECTED
@@ -136,8 +137,27 @@ class RobotAgent:
         self._heartbeat_thread: Optional[threading.Thread] = None
         self._running = False
 
+        self.camera_streamer: Optional[Any] = camera_streamer
+        if self.camera_streamer is None and self.config and self.config.camera_enabled:
+            try:
+                from app.robot_agent.camera_streamer import RobotAgentCameraStreamer
+            except ImportError:
+                from robot_agent.camera_streamer import RobotAgentCameraStreamer  # type: ignore
+
+            self.camera_streamer = RobotAgentCameraStreamer(
+                emit_fn=self._emit_camera_event,
+                is_connected_fn=lambda: self.is_connected,
+                enabled=True,
+                max_fps=self.config.camera_fps,
+                yolo_enabled=self.config.camera_yolo_enabled,
+            )
+
         self._register_socket_events()
         self._sync_safety_hardware_active()
+
+    def _emit_camera_event(self, event_name: str, payload: Dict[str, Any]) -> None:
+        if self.sio.connected:
+            self.sio.emit(event_name, payload)
 
     @property
     def state(self) -> ConnectionState:
@@ -238,6 +258,8 @@ class RobotAgent:
             self._set_state(ConnectionState.DISCONNECTED)
             self.safety_authority.enter_safe_stop("Socket.IO disconnected")
             self.hardware_executor.stop_and_release("Socket.IO disconnected")
+            if self.camera_streamer is not None:
+                self.camera_streamer.stop()
             self._sync_safety_hardware_active()
             logger.warning("Socket.IO disconnected from backend. Robot entered SAFE_IDLE / STOP.")
 
@@ -476,6 +498,8 @@ class RobotAgent:
                     daemon=True,
                 )
                 self._heartbeat_thread.start()
+                if self.camera_streamer is not None and self.camera_streamer.enabled:
+                    self.camera_streamer.start()
                 logger.info("RobotAgent connected and authenticated successfully.")
                 return True
             else:
@@ -501,6 +525,8 @@ class RobotAgent:
         """Gracefully disconnects from backend and enters SAFE_IDLE / STOP."""
         self._running = False
         self.watchdog.stop()
+        if self.camera_streamer is not None:
+            self.camera_streamer.stop()
 
         if self.sio.connected:
             try:
@@ -539,5 +565,10 @@ class RobotAgent:
             "emergency_stop": hw_payload["emergency_stop"],
             "safety_authority": self.safety_authority.get_status(),
             "hardware": self.hardware_executor.get_status(),
+            "camera": (
+                self.camera_streamer.get_status()
+                if self.camera_streamer is not None
+                else {"camera_enabled": False, "camera_online": False, "simulated": True}
+            ),
         }
 

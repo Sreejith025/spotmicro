@@ -45,6 +45,24 @@ def main(argv: list[str] | None = None) -> int:
         default=15.0,
         help="Socket.IO connection timeout in seconds (default: 15.0).",
     )
+    parser.add_argument(
+        "--camera",
+        action="store_true",
+        default=None,
+        help="Enable optional throttled JPEG camera streaming over Socket.IO.",
+    )
+    parser.add_argument(
+        "--camera-fps",
+        type=float,
+        default=None,
+        help="Max camera streaming FPS when --camera is enabled (default: 5.0).",
+    )
+    parser.add_argument(
+        "--camera-yolo",
+        action="store_true",
+        default=None,
+        help="Enable non-blocking YOLO11n inference in camera thread if weights exist.",
+    )
     args = parser.parse_args(argv)
 
     logging.basicConfig(
@@ -79,7 +97,11 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     try:
-        cfg = load_agent_config()
+        cfg = load_agent_config(
+            camera_enabled=args.camera,
+            camera_fps=args.camera_fps,
+            camera_yolo_enabled=args.camera_yolo,
+        )
     except ConfigurationError as e:
         logger.error(f"Configuration error: {e}")
         return 1
