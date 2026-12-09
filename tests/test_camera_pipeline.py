@@ -21,6 +21,7 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
+from app.onnx_camera_test import OnnxDetection
 from app.camera_pipeline import (
     CameraPipelineConfig,
     LiveCameraPipeline,
@@ -29,6 +30,7 @@ from app.camera_pipeline import (
     SyntheticCameraCapture,
     create_camera_capture,
     encode_frame_jpeg_b64,
+    encode_frame_jpeg_bytes,
     parse_args,
 )
 from app.robot_agent.camera_streamer import RobotAgentCameraStreamer
@@ -379,9 +381,15 @@ class TestPicamera2AndStreaming(unittest.TestCase):
         pic = Picamera2CameraCapture(width=320, height=240)
         self.assertFalse(pic.get_frame_metadata()["simulated"])
 
-    def test_encode_frame_jpeg_b64_and_resize(self):
+    def test_encode_frame_jpeg_bytes_and_b64_resize(self):
         import base64
         large = np.zeros((720, 1280, 3), dtype=np.uint8)
+        raw_bytes, bw, bh = encode_frame_jpeg_bytes(large, quality=65, max_width=640)
+        self.assertIsInstance(raw_bytes, bytes)
+        self.assertEqual(bw, 640)
+        self.assertEqual(bh, 360)
+        self.assertTrue(raw_bytes.startswith(b"\xff\xd8"))
+
         b64, w, h = encode_frame_jpeg_b64(large, quality=65, max_width=640)
         self.assertIsNotNone(b64)
         self.assertEqual(w, 640)
@@ -390,8 +398,8 @@ class TestPicamera2AndStreaming(unittest.TestCase):
         # Valid JPEG SOI header
         self.assertTrue(raw.startswith(b"\xff\xd8"))
 
-    def test_robot_agent_throttled_streaming_and_nonblocking_yolo(self):
-        """Verifies camera streaming via RobotAgent preserves hardware_active=False and does not block heartbeat."""
+    def test_robot_agent_throttled_streaming_and_nonblocking_onnx(self):
+        """Verifies binary camera streaming & ONNX inference preserve hardware_active=False and heartbeat."""
         mock_cam = MagicMock(spec=Picamera2CameraCapture)
         mock_cam.is_simulated = False
         mock_cam.backend_name = "picamera2"
@@ -403,22 +411,19 @@ class TestPicamera2AndStreaming(unittest.TestCase):
             None,
         )
 
-        # Mock YOLO output (1 person detection matching Ultralytics Boxes structure)
-        class _MockBoxes:
-            def __init__(self):
-                self.xyxyn = [[0.4, 0.2, 0.6, 0.8]]
-                self.conf = [0.88]
-                self.cls = [0]
-
-            def __len__(self):
-                return 1
-
-        class _MockResult:
-            def __init__(self):
-                self.names = {0: "person"}
-                self.boxes = _MockBoxes()
-
-        mock_yolo = MagicMock(return_value=[_MockResult()])
+        # Mock OnnxYoloDetector returning pixel xyxy detection & inference latency
+        mock_onnx = MagicMock()
+        mock_onnx.infer.return_value = (
+            [
+                OnnxDetection(
+                    class_id=0,
+                    class_name="person",
+                    confidence=0.88,
+                    bbox_xyxy=(128.0, 48.0, 192.0, 192.0),
+                )
+            ],
+            12.5,
+        )
 
         cfg = RobotAgentConfig(
             backend_url="https://spotmicro-backend.onrender.com",
@@ -440,7 +445,7 @@ class TestPicamera2AndStreaming(unittest.TestCase):
             max_fps=10.0,
             yolo_enabled=True,
             capture_device=mock_cam,
-            yolo_model=mock_yolo,
+            onnx_detector=mock_onnx,
         )
         agent = RobotAgent(config=cfg, sio_client=mock_sio, camera_streamer=streamer)
         try:
@@ -454,13 +459,25 @@ class TestPicamera2AndStreaming(unittest.TestCase):
             self.assertGreaterEqual(len(ping_events), 2)
             sample = frame_events[-1]
             self.assertFalse(sample["simulated"])
+            self.assertIsInstance(sample["frame_jpeg"], bytes)
+            self.assertTrue(sample["frame_jpeg"].startswith(b"\xff\xd8"))
             self.assertEqual(sample["camera_backend"], "picamera2")
             self.assertEqual(sample["mime_type"], "image/jpeg")
             self.assertTrue(sample["model_loaded"])
+            self.assertEqual(sample["inference_latency_ms"], 12.5)
+            self.assertGreater(sample["fps"], 0.0)
             self.assertEqual(len(sample["detections"]), 1)
             self.assertEqual(sample["detections"][0]["class"], "person")
+            self.assertEqual(sample["detections"][0]["bbox"], [0.4, 0.2, 0.6, 0.8])
             # Missing physical ultrasonic sensors preserves Rule 9 fail-safe (STOP or WAIT)
             self.assertIn(sample["decision"]["command"], ("STOP", "WAIT"))
+
+            hw_status = agent.get_hardware_status_payload()
+            self.assertTrue(hw_status["camera_enabled"])
+            self.assertTrue(hw_status["camera_online"])
+            self.assertEqual(hw_status["camera_status"], "LIVE")
+            self.assertFalse(hw_status["hardware_active"])
+
             self.assertFalse(agent.safety_authority.hardware_active)
             for forbidden in ("adafruit_pca9685", "board", "busio", "RPi.GPIO"):
                 self.assertNotIn(forbidden, sys.modules)
@@ -481,7 +498,10 @@ class TestPicamera2AndStreaming(unittest.TestCase):
         payload = streamer.capture_and_build_payload()
         self.assertIsNotNone(payload)
         self.assertTrue(payload["simulated"])
+        self.assertIsInstance(payload["frame_jpeg"], bytes)
+        self.assertTrue(payload["frame_jpeg"].startswith(b"\xff\xd8"))
         self.assertEqual(payload["camera_backend"], "synthetic")
+        self.assertEqual(streamer.get_status()["camera_status"], "SIMULATED")
         syn.stop()
 
     def test_create_camera_capture_respects_synthetic_and_picamera2(self):

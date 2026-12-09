@@ -419,12 +419,12 @@ class Picamera2CameraCapture:
             }
 
 
-def encode_frame_jpeg_b64(
+def encode_frame_jpeg_bytes(
     frame: np.ndarray,
-    quality: int = 70,
+    quality: int = 65,
     max_width: int = 640,
-) -> Tuple[Optional[str], int, int]:
-    """Encodes a BGR numpy frame as base64 JPEG, resizing if wider than max_width."""
+) -> Tuple[Optional[bytes], int, int]:
+    """Encodes a BGR numpy frame as raw JPEG bytes, resizing if wider than max_width."""
     if frame is None or not isinstance(frame, np.ndarray) or frame.size == 0:
         return None, 0, 0
 
@@ -440,7 +440,19 @@ def encode_frame_jpeg_b64(
     ok, buf = cv2.imencode(".jpg", target, [int(cv2.IMWRITE_JPEG_QUALITY), clamped_quality])
     if not ok:
         return None, 0, 0
-    return base64.b64encode(buf.tobytes()).decode("ascii"), int(w), int(h)
+    return buf.tobytes(), int(w), int(h)
+
+
+def encode_frame_jpeg_b64(
+    frame: np.ndarray,
+    quality: int = 70,
+    max_width: int = 640,
+) -> Tuple[Optional[str], int, int]:
+    """Encodes a BGR numpy frame as base64 JPEG, resizing if wider than max_width."""
+    raw_bytes, w, h = encode_frame_jpeg_bytes(frame, quality=quality, max_width=max_width)
+    if raw_bytes is None:
+        return None, 0, 0
+    return base64.b64encode(raw_bytes).decode("ascii"), w, h
 
 
 # ---------------------------------------------------------------------------

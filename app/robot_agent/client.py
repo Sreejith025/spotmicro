@@ -206,6 +206,12 @@ class RobotAgent:
             and safety_state == "SAFE"
         )
 
+        cam_status = (
+            self.camera_streamer.get_status()
+            if self.camera_streamer is not None
+            else {"camera_enabled": False, "camera_online": False, "camera_status": "SIMULATED"}
+        )
+
         return {
             "robot_id": "pi5",
             "connected": connected,
@@ -218,6 +224,9 @@ class RobotAgent:
             "watchdog_stale": watchdog_stale,
             "current_command": self.safety_authority.current_command.value,
             "is_safe_idle": self.safety_authority.is_safe_idle,
+            "camera_enabled": bool(cam_status.get("camera_enabled", False)),
+            "camera_online": bool(cam_status.get("camera_online", False)),
+            "camera_status": str(cam_status.get("camera_status", "SIMULATED")),
             "timestamp": time.time(),
         }
 
