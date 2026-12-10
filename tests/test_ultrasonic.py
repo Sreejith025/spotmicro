@@ -12,18 +12,24 @@ and verify SPOTMICRO_HARDWARE_ENABLED=false / zero servo activation.
 from __future__ import annotations
 
 import sys
+import threading
 import time
+import types
 import unittest
 import warnings
 from pathlib import Path
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from hardware.config import ULTRASONIC_PINS
-from hardware.ultrasonic import POLL_ORDER, UltrasonicArrayMonitor
+from hardware.ultrasonic import (
+    POLL_ORDER,
+    UltrasonicArrayMonitor,
+    _ManagedDistanceSensor,
+)
 from app.robot_agent.client import RobotAgent
 from app.robot_agent.config import RobotAgentConfig, load_agent_config
 
@@ -240,6 +246,139 @@ class TestUltrasonicIntegration(unittest.TestCase):
         )
         self.assertFalse(cfg.hardware_enabled)
         self.assertFalse(cfg.ultrasonic_enabled)
+
+    def test_managed_distance_sensor_prevents_background_thread_trigger_race(self):
+        """
+        Reproduces gpiozero DistanceSensor's _queue + _trigger=None close race and
+        verifies _ManagedDistanceSensor stops _queue immediately so zero background
+        fill threads run in parallel or touch _trigger.pin after close().
+        """
+        thread_errors: list[Exception] = []
+        active_queues: list[object] = []
+
+        class _FakePin:
+            state = False
+
+        class _FakeTrigger:
+            def __init__(self):
+                self.pin = _FakePin()
+
+            def close(self):
+                self.pin = None
+
+        class _FakeQueue(threading.Thread):
+            def __init__(self, read_fn):
+                super().__init__(daemon=True)
+                self._read_fn = read_fn
+                self.stopping = threading.Event()
+                self.start()
+
+            def run(self):
+                while not self.stopping.is_set():
+                    try:
+                        self._read_fn()
+                    except Exception as exc:
+                        thread_errors.append(exc)
+                        break
+                    self.stopping.wait(0.005)
+
+            def stop(self):
+                self.stopping.set()
+                if self.is_alive():
+                    self.join(timeout=2.0)
+
+        class _FakeGpioZeroDistanceSensor:
+            def __init__(self, echo, trigger, max_distance=4.0, queue_len=1, partial=False):
+                self.echo = echo
+                self.trigger = trigger
+                self.max_distance = max_distance
+                self._trigger = _FakeTrigger()
+                self.closed = False
+                self._no_echo_mode = (echo == 6)  # Simulate Rear J8 missing echo
+                self._queue = _FakeQueue(self._read)
+                active_queues.append(self._queue)
+
+            def _read(self):
+                # Mirrors gpiozero DistanceSensor._read accessing self._trigger.pin.state
+                self._trigger.pin.state = True
+                self._trigger.pin.state = False
+                if self._no_echo_mode:
+                    warnings.warn("no echo received", _DistanceSensorNoEcho)
+                    return 1.0
+                return 0.15 / self.max_distance  # 15.0 cm normalized
+
+            def close(self):
+                # Intentionally reproduces gpiozero's close order (_trigger cleared first!)
+                if self._trigger is not None:
+                    self._trigger.close()
+                self._trigger = None
+                if getattr(self, "_queue", None) is not None:
+                    self._queue.stop()
+                    self._queue = None
+                self.closed = True
+
+        fake_mod = types.ModuleType("gpiozero")
+        fake_mod.DistanceSensor = _FakeGpioZeroDistanceSensor
+
+        with patch.dict(sys.modules, {"gpiozero": fake_mod}):
+            monitor = UltrasonicArrayMonitor(enabled=True, inter_sensor_delay_s=0.0)
+            self.assertEqual(monitor._init_sensors(), 4)
+            # Every background _queue thread must already be stopped right after init
+            for q in active_queues:
+                self.assertFalse(q.is_alive())
+            try:
+                payload = monitor.poll_once()
+                self.assertEqual(payload["front_distance_cm"], 15.0)
+                self.assertIsNone(payload["rear_distance_cm"])
+                self.assertEqual(payload["sensors"]["rear"]["status"], "no_echo")
+                self.assertEqual(payload["left_distance_cm"], 15.0)
+                self.assertEqual(payload["right_distance_cm"], 15.0)
+                self.assertEqual(payload["sensor_status"]["online_count"], 3)
+            finally:
+                raw_handles = [
+                    m._sensor
+                    for m in monitor._sensors.values()
+                    if isinstance(m, _ManagedDistanceSensor)
+                ]
+                monitor.stop()
+                for raw in raw_handles:
+                    self.assertTrue(raw.closed)
+
+        self.assertEqual(thread_errors, [])
+
+    def test_repeated_init_poll_shutdown_and_post_stop_safety(self):
+        created: list[_MockDistanceSensor] = []
+
+        def factory(direction: str, _t: int, _e: int, _m: float):
+            sensor = _MockDistanceSensor(lambda: 0.25, direction)
+            created.append(sensor)
+            return sensor
+
+        monitor = UltrasonicArrayMonitor(
+            enabled=True,
+            inter_sensor_delay_s=0.0,
+            sensor_factory=factory,
+        )
+
+        for cycle in range(3):
+            self.assertEqual(monitor._init_sensors(), 4)
+            payload = monitor.poll_once()
+            self.assertEqual(payload["front_distance_cm"], 25.0)
+            self.assertEqual(payload["sensor_status"]["online_count"], 4)
+            monitor.stop()
+            self.assertTrue(all(s.closed for s in created))
+
+            # Polling while stopped must never read closed GPIO handles
+            after_stop = monitor.poll_once()
+            for d in POLL_ORDER:
+                self.assertIsNone(after_stop[f"{d}_distance_cm"])
+                self.assertFalse(after_stop["sensors"][d]["valid"])
+
+        # Background start/stop cycle cleanup
+        self.assertTrue(monitor.start())
+        time.sleep(0.12)
+        monitor.stop()
+        self.assertTrue(all(s.closed for s in created))
 
 
 if __name__ == "__main__":

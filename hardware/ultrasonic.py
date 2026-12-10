@@ -52,23 +52,101 @@ logger = logging.getLogger("SpotMicroUltrasonic")
 POLL_ORDER: Tuple[str, ...] = ("front", "rear", "left", "right")
 
 
+def _stop_sensor_background_queue(sensor: Any) -> None:
+    """
+    Stops and detaches gpiozero SmoothedInputDevice._queue BEFORE trigger/echo
+    pins are closed so background fill threads cannot dereference _trigger=None.
+    """
+    queue = getattr(sensor, "_queue", None)
+    if queue is None:
+        return
+    stop_fn = getattr(queue, "stop", None)
+    if callable(stop_fn):
+        try:
+            stop_fn()
+        except (AttributeError, RuntimeError):
+            pass
+    try:
+        sensor._queue = None
+    except Exception:
+        pass
+
+
+class _ManagedDistanceSensor:
+    """
+    Synchronous lifecycle wrapper around gpiozero.DistanceSensor.
+    - Stops the internal GPIOQueue background fill thread immediately after creation
+      to eliminate parallel ultrasonic firing (cross-talk) and close-time races.
+    - Synchronizes every single-shot _read() and idempotent close() under a lock.
+    """
+
+    def __init__(self, raw_sensor: Any, max_distance_m: float):
+        self._sensor = raw_sensor
+        self._max_distance_m = float(max_distance_m)
+        self._lock = threading.Lock()
+        self._closed = False
+        _stop_sensor_background_queue(self._sensor)
+
+    @property
+    def distance(self) -> Optional[float]:
+        with self._lock:
+            sensor = self._sensor
+            if self._closed or sensor is None:
+                return None
+            if getattr(sensor, "closed", False):
+                return None
+            if getattr(sensor, "_trigger", None) is None:
+                return None
+
+            read_fn = getattr(sensor, "_read", None)
+            if callable(read_fn):
+                raw_norm = read_fn()
+                if raw_norm is None:
+                    return None
+                max_m = float(getattr(sensor, "max_distance", self._max_distance_m))
+                return float(raw_norm) * max_m
+
+            return getattr(sensor, "distance", None)
+
+    def close(self) -> None:
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            sensor = self._sensor
+            self._sensor = None
+
+        if sensor is None:
+            return
+        _stop_sensor_background_queue(sensor)
+        close_fn = getattr(sensor, "close", None)
+        if callable(close_fn):
+            close_fn()
+
+
 def _default_gpiozero_sensor_factory(
     direction: str,
     trig_pin: int,
     echo_pin: int,
     max_distance_m: float,
 ) -> Any:
-    """Lazily imports gpiozero.DistanceSensor and constructs a sensor handle."""
+    """
+    Lazily imports gpiozero.DistanceSensor, stops its background queue thread,
+    and returns a synchronized single-shot wrapper.
+    """
     gpiozero_mod = importlib.import_module("gpiozero")
     distance_sensor_cls = getattr(gpiozero_mod, "DistanceSensor")
 
-    return distance_sensor_cls(
-        echo=echo_pin,
-        trigger=trig_pin,
-        max_distance=max_distance_m,
-        queue_len=1,
-        partial=False,
-    )
+    with warnings.catch_warnings():
+        warnings.filterwarnings("ignore", message=".*no echo.*")
+        raw_sensor = distance_sensor_cls(
+            echo=echo_pin,
+            trigger=trig_pin,
+            max_distance=max_distance_m,
+            queue_len=1,
+            partial=False,
+        )
+        return _ManagedDistanceSensor(raw_sensor, max_distance_m=max_distance_m)
 
 
 def _warning_is_no_echo(warning_record: warnings.WarningMessage) -> bool:
@@ -87,7 +165,7 @@ class UltrasonicArrayMonitor:
         self,
         enabled: bool = True,
         poll_interval_s: float = 0.25,
-        inter_sensor_delay_s: float = 0.03,
+        inter_sensor_delay_s: float = 0.06,
         max_distance_m: float = ULTRASONIC_MAX_DISTANCE_CM / 100.0,
         min_distance_cm: float = ULTRASONIC_MIN_DISTANCE_CM,
         obstacle_threshold_cm: float = ULTRASONIC_DEFAULT_THRESHOLD_CM,
@@ -119,6 +197,7 @@ class UltrasonicArrayMonitor:
         self._sleep_fn = sleep_fn
 
         self._lock = threading.Lock()
+        self._io_lock = threading.RLock()
         self._stop_event = threading.Event()
         self._running = False
         self._thread: Optional[threading.Thread] = None
@@ -151,47 +230,53 @@ class UltrasonicArrayMonitor:
 
     def _init_sensors(self) -> int:
         """Initializes all configured HC-SR04 sensors cleanly; isolates per-sensor failures."""
-        self._close_sensors()
-        initialized = 0
-        for direction in POLL_ORDER:
-            cfg = self.pin_map.get(direction)
-            if not cfg:
-                self._init_errors[direction] = "Missing pin configuration"
-                continue
-            trig = int(cfg["trig"])
-            echo = int(cfg["echo"])
-            try:
-                sensor = self._sensor_factory(direction, trig, echo, self.max_distance_m)
-                if sensor is None:
-                    self._init_errors[direction] = "Sensor factory returned None"
+        with self._io_lock:
+            self._close_sensors()
+            self._stop_event.clear()
+            self._init_errors.clear()
+            initialized = 0
+            for direction in POLL_ORDER:
+                cfg = self.pin_map.get(direction)
+                if not cfg:
+                    self._init_errors[direction] = "Missing pin configuration"
                     continue
-                self._sensors[direction] = sensor
-                self._init_errors.pop(direction, None)
-                initialized += 1
-            except Exception as e:
-                self._init_errors[direction] = str(e)
-                logger.warning(
-                    "Failed to initialize %s HC-SR04 (%s TRIG=GPIO%d ECHO=GPIO%d): %s",
-                    direction,
-                    cfg.get("connector", "?"),
-                    trig,
-                    echo,
-                    e,
-                )
-        return initialized
+                trig = int(cfg["trig"])
+                echo = int(cfg["echo"])
+                try:
+                    sensor = self._sensor_factory(direction, trig, echo, self.max_distance_m)
+                    if sensor is None:
+                        self._init_errors[direction] = "Sensor factory returned None"
+                        continue
+                    self._sensors[direction] = sensor
+                    self._init_errors.pop(direction, None)
+                    initialized += 1
+                except Exception as e:
+                    self._init_errors[direction] = str(e)
+                    logger.warning(
+                        "Failed to initialize %s HC-SR04 (%s TRIG=GPIO%d ECHO=GPIO%d): %s",
+                        direction,
+                        cfg.get("connector", "?"),
+                        trig,
+                        echo,
+                        e,
+                    )
+            return initialized
 
     def _close_sensors(self) -> None:
-        """Closes all open gpiozero DistanceSensor handles safely."""
-        for direction, sensor in list(self._sensors.items()):
-            if sensor is None:
-                continue
-            close_fn = getattr(sensor, "close", None)
-            if callable(close_fn):
-                try:
-                    close_fn()
-                except Exception as e:
-                    logger.debug("Error closing %s ultrasonic sensor: %s", direction, e)
-        self._sensors.clear()
+        """Stops any background sensor queues first, then closes all GPIO handles safely."""
+        with self._io_lock:
+            sensors_to_close = list(self._sensors.items())
+            self._sensors.clear()
+            for direction, sensor in sensors_to_close:
+                if sensor is None:
+                    continue
+                _stop_sensor_background_queue(sensor)
+                close_fn = getattr(sensor, "close", None)
+                if callable(close_fn):
+                    try:
+                        close_fn()
+                    except Exception as e:
+                        logger.debug("Error closing %s ultrasonic sensor: %s", direction, e)
 
     def read_sensor(self, direction: str) -> Dict[str, Any]:
         """
@@ -211,30 +296,41 @@ class UltrasonicArrayMonitor:
             "simulated": False,
         }
 
-        sensor = self._sensors.get(direction)
-        if sensor is None:
-            return {
-                **base,
-                "distance_cm": None,
-                "valid": False,
-                "status": "error" if direction in self._init_errors else "unavailable",
-                "obstacle_warning": False,
-                "error": self._init_errors.get(direction, "Sensor not initialized"),
-            }
+        with self._io_lock:
+            if self._stop_event.is_set():
+                return {
+                    **base,
+                    "distance_cm": None,
+                    "valid": False,
+                    "status": "unavailable",
+                    "obstacle_warning": False,
+                    "error": "Sensor monitor stopped",
+                }
 
-        try:
-            with warnings.catch_warnings(record=True) as caught:
-                warnings.simplefilter("always")
-                raw_metres = sensor.distance
-        except Exception as e:
-            return {
-                **base,
-                "distance_cm": None,
-                "valid": False,
-                "status": "error",
-                "obstacle_warning": False,
-                "error": str(e),
-            }
+            sensor = self._sensors.get(direction)
+            if sensor is None:
+                return {
+                    **base,
+                    "distance_cm": None,
+                    "valid": False,
+                    "status": "error" if direction in self._init_errors else "unavailable",
+                    "obstacle_warning": False,
+                    "error": self._init_errors.get(direction, "Sensor not initialized"),
+                }
+
+            try:
+                with warnings.catch_warnings(record=True) as caught:
+                    warnings.simplefilter("always")
+                    raw_metres = sensor.distance
+            except Exception as e:
+                return {
+                    **base,
+                    "distance_cm": None,
+                    "valid": False,
+                    "status": "error",
+                    "obstacle_warning": False,
+                    "error": str(e),
+                }
 
         if any(_warning_is_no_echo(w) for w in caught):
             return {
