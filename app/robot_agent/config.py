@@ -35,6 +35,9 @@ class RobotAgentConfig:
     camera_enabled: bool = False
     camera_fps: float = 5.0
     camera_yolo_enabled: bool = False
+    ultrasonic_enabled: bool = False
+    ultrasonic_interval_s: float = 0.25
+    ultrasonic_threshold_cm: float = 30.0
 
     def __post_init__(self):
         if not self.backend_url or not isinstance(self.backend_url, str):
@@ -66,6 +69,15 @@ class RobotAgentConfig:
 
         if not isinstance(self.camera_yolo_enabled, bool):
             raise ConfigurationError("camera_yolo_enabled must be a boolean.")
+
+        if not isinstance(self.ultrasonic_enabled, bool):
+            raise ConfigurationError("ultrasonic_enabled must be a boolean.")
+
+        if self.ultrasonic_interval_s <= 0:
+            raise ConfigurationError("ultrasonic_interval_s must be strictly positive.")
+
+        if self.ultrasonic_threshold_cm <= 0:
+            raise ConfigurationError("ultrasonic_threshold_cm must be strictly positive.")
 
     def __repr__(self) -> str:
         """Sanitized representation that never prints the actual secret token."""
@@ -174,6 +186,12 @@ def get_safe_config_diagnostic(dotenv_path: Optional[str] = None) -> Dict[str, A
     except ConfigurationError:
         hw_enabled = False
 
+    raw_ultra = os.environ.get("SPOTMICRO_ULTRASONIC_ENABLED", "false").strip()
+    try:
+        ultra_enabled = _parse_bool_env(raw_ultra, default=False)
+    except ConfigurationError:
+        ultra_enabled = False
+
     return {
         "dotenv_loaded_from": loaded_files,
         "backend_url_status": "SET" if backend_url else "MISSING",
@@ -181,6 +199,7 @@ def get_safe_config_diagnostic(dotenv_path: Optional[str] = None) -> Dict[str, A
         "token_status": "SET" if token else "MISSING",
         "token_length": len(token),
         "hardware_enabled": hw_enabled,
+        "ultrasonic_enabled": ultra_enabled,
     }
 
 
@@ -205,6 +224,9 @@ def load_agent_config(
     camera_enabled: Optional[bool] = None,
     camera_fps: Optional[float] = None,
     camera_yolo_enabled: Optional[bool] = None,
+    ultrasonic_enabled: Optional[bool] = None,
+    ultrasonic_interval_s: Optional[float] = None,
+    ultrasonic_threshold_cm: Optional[float] = None,
     dotenv_path: Optional[str] = None,
 ) -> RobotAgentConfig:
     """
@@ -261,6 +283,26 @@ def load_agent_config(
             default=False,
         )
 
+    if ultrasonic_enabled is None:
+        ultrasonic_enabled = _parse_bool_env(
+            os.environ.get("SPOTMICRO_ULTRASONIC_ENABLED", "false"),
+            default=False,
+        )
+
+    if ultrasonic_interval_s is None:
+        raw_u_int = os.environ.get("SPOTMICRO_ULTRASONIC_INTERVAL_S", "0.25").strip()
+        try:
+            ultrasonic_interval_s = float(raw_u_int)
+        except ValueError:
+            raise ConfigurationError(f"Invalid SPOTMICRO_ULTRASONIC_INTERVAL_S: {raw_u_int}")
+
+    if ultrasonic_threshold_cm is None:
+        raw_u_thresh = os.environ.get("SPOTMICRO_ULTRASONIC_THRESHOLD_CM", "30.0").strip()
+        try:
+            ultrasonic_threshold_cm = float(raw_u_thresh)
+        except ValueError:
+            raise ConfigurationError(f"Invalid SPOTMICRO_ULTRASONIC_THRESHOLD_CM: {raw_u_thresh}")
+
     return RobotAgentConfig(
         backend_url=resolved_url,
         operator_token=resolved_token,
@@ -270,5 +312,8 @@ def load_agent_config(
         camera_enabled=camera_enabled,
         camera_fps=camera_fps,
         camera_yolo_enabled=camera_yolo_enabled,
+        ultrasonic_enabled=ultrasonic_enabled,
+        ultrasonic_interval_s=ultrasonic_interval_s,
+        ultrasonic_threshold_cm=ultrasonic_threshold_cm,
     )
 

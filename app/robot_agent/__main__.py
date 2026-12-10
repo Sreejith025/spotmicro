@@ -63,6 +63,24 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="Enable non-blocking YOLO11n inference in camera thread if weights exist.",
     )
+    parser.add_argument(
+        "--ultrasonic",
+        action="store_true",
+        default=None,
+        help="Enable sequential HC-SR04 4-direction ultrasonic sensor polling.",
+    )
+    parser.add_argument(
+        "--ultrasonic-interval",
+        type=float,
+        default=None,
+        help="Ultrasonic polling interval in seconds (default: 0.25).",
+    )
+    parser.add_argument(
+        "--ultrasonic-threshold",
+        type=float,
+        default=None,
+        help="Obstacle warning distance threshold in centimetres (default: 30.0).",
+    )
     args = parser.parse_args(argv)
 
     logging.basicConfig(
@@ -83,7 +101,11 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.check:
         try:
-            cfg = load_agent_config()
+            cfg = load_agent_config(
+                ultrasonic_enabled=args.ultrasonic,
+                ultrasonic_interval_s=args.ultrasonic_interval,
+                ultrasonic_threshold_cm=args.ultrasonic_threshold,
+            )
             agent = RobotAgent(config=cfg)
         except ConfigurationError as e:
             logger.warning(f"Configuration check: {e}. Creating fail-closed safe agent.")
@@ -101,6 +123,9 @@ def main(argv: list[str] | None = None) -> int:
             camera_enabled=args.camera,
             camera_fps=args.camera_fps,
             camera_yolo_enabled=args.camera_yolo,
+            ultrasonic_enabled=args.ultrasonic,
+            ultrasonic_interval_s=args.ultrasonic_interval,
+            ultrasonic_threshold_cm=args.ultrasonic_threshold,
         )
     except ConfigurationError as e:
         logger.error(f"Configuration error: {e}")

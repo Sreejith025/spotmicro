@@ -39,3 +39,14 @@ COMMAND_TEST_POSES = {
     "TURN_LEFT": {0: 75.0, 1: 75.0, 2: 105.0, 3: 105.0},
     "TURN_RIGHT": {0: 105.0, 1: 105.0, 2: 75.0, 3: 75.0},
 }
+
+# Confirmed Four-Direction HC-SR04 Ultrasonic Sensor BCM GPIO Mapping
+ULTRASONIC_PINS = {
+    "front": {"connector": "J7", "trig": 23, "echo": 24},
+    "rear": {"connector": "J8", "trig": 5, "echo": 6},
+    "left": {"connector": "J9", "trig": 17, "echo": 27},
+    "right": {"connector": "J10", "trig": 22, "echo": 26},
+}
+ULTRASONIC_MIN_DISTANCE_CM = 2.0
+ULTRASONIC_MAX_DISTANCE_CM = 400.0
+ULTRASONIC_DEFAULT_THRESHOLD_CM = 30.0

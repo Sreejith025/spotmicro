@@ -90,6 +90,7 @@ class RobotAgent:
         http_session: Optional[requests.Session] = None,
         servo_controller: Optional[Any] = None,
         camera_streamer: Optional[Any] = None,
+        ultrasonic_monitor: Optional[Any] = None,
     ):
         self._lock = threading.Lock()
         self._state: ConnectionState = ConnectionState.DISCONNECTED
@@ -152,12 +153,38 @@ class RobotAgent:
                 yolo_enabled=self.config.camera_yolo_enabled,
             )
 
+        self.ultrasonic_monitor: Optional[Any] = ultrasonic_monitor
+        if self.ultrasonic_monitor is not None:
+            setter = getattr(self.ultrasonic_monitor, "set_telemetry_callback", None)
+            if callable(setter):
+                setter(self._emit_ultrasonic_telemetry)
+        elif self.config and self.config.ultrasonic_enabled:
+            try:
+                from hardware.ultrasonic import UltrasonicArrayMonitor
+            except ImportError:
+                UltrasonicArrayMonitor = None  # type: ignore
+
+            if UltrasonicArrayMonitor is not None:
+                self.ultrasonic_monitor = UltrasonicArrayMonitor(
+                    enabled=True,
+                    poll_interval_s=self.config.ultrasonic_interval_s,
+                    obstacle_threshold_cm=self.config.ultrasonic_threshold_cm,
+                    on_telemetry_callback=self._emit_ultrasonic_telemetry,
+                )
+
         self._register_socket_events()
         self._sync_safety_hardware_active()
 
     def _emit_camera_event(self, event_name: str, payload: Dict[str, Any]) -> None:
         if self.sio.connected:
             self.sio.emit(event_name, payload)
+
+    def _emit_ultrasonic_telemetry(self, payload: Dict[str, Any]) -> None:
+        if self.is_connected:
+            try:
+                self.sio.emit("robot_ultrasonic_telemetry", payload)
+            except Exception as e:
+                logger.debug(f"Failed to emit ultrasonic telemetry: {e}")
 
     @property
     def state(self) -> ConnectionState:
@@ -211,6 +238,11 @@ class RobotAgent:
             if self.camera_streamer is not None
             else {"camera_enabled": False, "camera_online": False, "camera_status": "SIMULATED"}
         )
+        ultra_status = (
+            self.ultrasonic_monitor.get_status()
+            if self.ultrasonic_monitor is not None
+            else {"ultrasonic_enabled": False, "ultrasonic_online": False}
+        )
 
         return {
             "robot_id": "pi5",
@@ -227,6 +259,8 @@ class RobotAgent:
             "camera_enabled": bool(cam_status.get("camera_enabled", False)),
             "camera_online": bool(cam_status.get("camera_online", False)),
             "camera_status": str(cam_status.get("camera_status", "SIMULATED")),
+            "ultrasonic_enabled": bool(ultra_status.get("ultrasonic_enabled", False)),
+            "ultrasonic_online": bool(ultra_status.get("ultrasonic_online", False)),
             "timestamp": time.time(),
         }
 
@@ -269,6 +303,8 @@ class RobotAgent:
             self.hardware_executor.stop_and_release("Socket.IO disconnected")
             if self.camera_streamer is not None:
                 self.camera_streamer.stop()
+            if self.ultrasonic_monitor is not None:
+                self.ultrasonic_monitor.stop()
             self._sync_safety_hardware_active()
             logger.warning("Socket.IO disconnected from backend. Robot entered SAFE_IDLE / STOP.")
 
@@ -509,6 +545,8 @@ class RobotAgent:
                 self._heartbeat_thread.start()
                 if self.camera_streamer is not None and self.camera_streamer.enabled:
                     self.camera_streamer.start()
+                if self.ultrasonic_monitor is not None and self.ultrasonic_monitor.enabled:
+                    self.ultrasonic_monitor.start()
                 logger.info("RobotAgent connected and authenticated successfully.")
                 return True
             else:
@@ -536,6 +574,8 @@ class RobotAgent:
         self.watchdog.stop()
         if self.camera_streamer is not None:
             self.camera_streamer.stop()
+        if self.ultrasonic_monitor is not None:
+            self.ultrasonic_monitor.stop()
 
         if self.sio.connected:
             try:
@@ -578,6 +618,11 @@ class RobotAgent:
                 self.camera_streamer.get_status()
                 if self.camera_streamer is not None
                 else {"camera_enabled": False, "camera_online": False, "simulated": True}
+            ),
+            "ultrasonic": (
+                self.ultrasonic_monitor.get_status()
+                if self.ultrasonic_monitor is not None
+                else {"ultrasonic_enabled": False, "ultrasonic_online": False, "online_count": 0, "total_sensors": 4}
             ),
         }
 
