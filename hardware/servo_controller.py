@@ -1,12 +1,13 @@
 """
 SpotMicro PCA9685 Hardware Servo Controller
 =========================================
-Safe hardware interface for the PCA9685 16-channel PWM driver (I2C 0x40, 50 Hz).
+Safe hardware interface for the PCA9685 16-channel PWM driver
+(I2C bus 3 /dev/i2c-3 on GPIO16 SDA / GPIO20 SCL, address 0x40, 50 Hz).
 
 SAFETY CONSTRAINTS:
 - Hardware output is DISABLED by default (enabled=False).
-- Hardware modules (board, busio, adafruit_pca9685) are imported lazily ONLY when
-  enabled=True and initialized with real hardware.
+- Hardware modules (adafruit_extended_bus, adafruit_pca9685) are imported lazily
+  ONLY when enabled=True and initialized with real hardware.
 - Only configured allowed channels (default: CH0-CH3) may ever be actuated.
 - Conservative mechanical angle limits (default: 45 deg - 135 deg) are enforced.
 - release_all() and close() zero PWM on all allowed channels.
@@ -23,18 +24,24 @@ from typing import Any, Dict, Iterable, List, Optional, Tuple
 try:
     from hardware.config import (
         ACTIVE_SERVO_CHANNELS,
+        I2C_BUS,
         PCA9685_ADDRESS,
         SERVO_FREQUENCY,
         SERVO_MAX_SAFE_ANGLE,
         SERVO_MIN_SAFE_ANGLE,
     )
+    from hardware.i2c_bus import create_i2c_bus, get_i2c_device_path
 except ImportError:
     _cfg = importlib.import_module("config")
+    _i2c_mod = importlib.import_module("i2c_bus")
     ACTIVE_SERVO_CHANNELS = _cfg.ACTIVE_SERVO_CHANNELS
+    I2C_BUS = _cfg.I2C_BUS
     PCA9685_ADDRESS = _cfg.PCA9685_ADDRESS
     SERVO_FREQUENCY = _cfg.SERVO_FREQUENCY
     SERVO_MAX_SAFE_ANGLE = _cfg.SERVO_MAX_SAFE_ANGLE
     SERVO_MIN_SAFE_ANGLE = _cfg.SERVO_MIN_SAFE_ANGLE
+    create_i2c_bus = _i2c_mod.create_i2c_bus
+    get_i2c_device_path = _i2c_mod.get_i2c_device_path
 
 logger = logging.getLogger("SpotMicroHardware.ServoController")
 
@@ -51,7 +58,10 @@ class ServoController:
         max_angle: float = SERVO_MAX_SAFE_ANGLE,
         enabled: bool = False,
         pca: Optional[Any] = None,
+        bus: int = I2C_BUS,
+        i2c: Optional[Any] = None,
     ):
+        self.bus = int(bus)
         self.address = int(address)
         self.frequency = int(frequency)
         if self.frequency <= 0:
@@ -75,6 +85,8 @@ class ServoController:
         self._lock = threading.RLock()
         self.enabled: bool = bool(enabled)
         self.pca: Optional[Any] = pca
+        self._i2c: Optional[Any] = i2c
+        self._owns_i2c: bool = False
         self._initialized: bool = False
 
         if self.enabled:
@@ -82,7 +94,7 @@ class ServoController:
         else:
             logger.info(
                 "ServoController constructed with hardware execution DISABLED "
-                f"(address=0x{self.address:02x}, allowed_channels={list(self._allowed_channels)})"
+                f"(bus={self.bus}, address=0x{self.address:02x}, allowed_channels={list(self._allowed_channels)})"
             )
 
     @property
@@ -108,18 +120,20 @@ class ServoController:
                 return True
 
             if self.pca is None:
-                board = importlib.import_module("board")
-                busio = importlib.import_module("busio")
                 adafruit_pca9685 = importlib.import_module("adafruit_pca9685")
 
-                i2c = busio.I2C(board.SCL, board.SDA)
-                self.pca = adafruit_pca9685.PCA9685(i2c, address=self.address)
+                if self._i2c is None:
+                    self._i2c = create_i2c_bus(self.bus)
+                    self._owns_i2c = True
+
+                self.pca = adafruit_pca9685.PCA9685(self._i2c, address=self.address)
 
             self.pca.frequency = self.frequency
             self._initialized = True
             logger.info(
-                f"ServoController initialized (address=0x{self.address:02x}, "
-                f"frequency={self.frequency}Hz, allowed_channels={list(self._allowed_channels)})"
+                f"ServoController initialized (bus={self.bus}, dev={get_i2c_device_path(self.bus)}, "
+                f"address=0x{self.address:02x}, frequency={self.frequency}Hz, "
+                f"allowed_channels={list(self._allowed_channels)})"
             )
             return True
 
@@ -249,6 +263,13 @@ class ServoController:
                     except Exception as e:
                         logger.error(f"Error during PCA9685 deinit: {e}")
                     self.pca = None
+                if self._owns_i2c and self._i2c is not None and hasattr(self._i2c, "deinit"):
+                    try:
+                        self._i2c.deinit()
+                    except Exception as e:
+                        logger.error(f"Error during I2C deinit: {e}")
+                    self._i2c = None
+                    self._owns_i2c = False
                 self._initialized = False
                 self.enabled = False
                 logger.info("ServoController closed cleanly.")

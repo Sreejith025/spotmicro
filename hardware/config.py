@@ -21,7 +21,20 @@ SERVO_CHANNELS = {
     },
 }
 
+# Centralized I2C Bus Configuration (Software I2C Bus 3 via i2c-gpio overlay)
+# dtoverlay=i2c-gpio,bus=3,i2c_gpio_sda=16,i2c_gpio_scl=20
+I2C_BUS = 3
+I2C_SDA_GPIO = 16
+I2C_SCL_GPIO = 20
+I2C_DEVICE_PATH = f"/dev/i2c-{I2C_BUS}"
+
+# I2C Device Addresses
 PCA9685_ADDRESS = 0x40
+PCA9685_ALL_CALL_ADDRESS = 0x70
+BNO055_ADDRESS = 0x28
+BNO055_ALTERNATE_ADDRESS = 0x29
+BNO055_ADDRESSES = (BNO055_ADDRESS, BNO055_ALTERNATE_ADDRESS)
+
 SERVO_FREQUENCY = 50
 
 # Stage 3: Verified 4-servo subset (2 mechanical legs on CH0-CH3)
